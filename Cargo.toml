@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+members = ["crates/bifrost-core", "crates/bifrost"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.99"
+
+[workspace.dependencies]
+bifrost-core = { path = "crates/bifrost-core" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+percent-encoding = "2"
+url = "2"
+thiserror = "2"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+
+# Rune is pre-release and is not published to crates.io. Every crate in the
+# graph pins the same `dev` revision (`dev` is never rewritten).
+rune = { git = "https://github.com/anomalyco/rune", rev = "146052408d01d631e93a67dfcd00de40037fb40b" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "146052408d01d631e93a67dfcd00de40037fb40b" }

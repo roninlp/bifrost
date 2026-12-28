@@ -1,0 +1,22 @@
+{
+  "source": {
+    "repo": "https://github.com/anomalyco/rune",
+    "path": "skills/rune",
+    "ref": "dev",
+    "commit": "205ff3f480ab559b1c884f9250ec37e4182bdb59",
+    "raw_url": "https://raw.githubusercontent.com/anomalyco/rune/dev/skills/rune/SKILL.md"
+  },
+  "installed_at": "2026-12-28T16:36:37Z",
+  "method": "manual download via raw.githubusercontent.com",
+  "files": [
+    {
+      "path": "SKILL.md",
+      "size": 4721,
+      "git_blob_sha1": "6a4cdcd170aa06b0d3a2131b80c18b0c90447e2a"
+    }
+  ],
+  "mirrors": [
+    ".agents/skills/rune",
+    ".opencode/skills/rune"
+  ]
+}

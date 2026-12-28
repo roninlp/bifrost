@@ -1,0 +1,26 @@
+[package]
+name = "bifrost"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+# Headless `--scene` / `--snap` / `--tree` / `--script` flags are built into debug
+# builds; release builds include them when this feature is enabled.
+tooling = ["rune/tooling"]
+
+[package.metadata.rune.bundle]
+name = "Bifrost"
+id = "dev.bifrost.app"
+category = "Network"
+copyright = "Copyright © 2026 Bifrost contributors"
+publisher = "CN=Bifrost"
+icon = "assets/icon.png"
+
+[dependencies]
+bifrost-core = { workspace = true }
+serde_json = { workspace = true }
+rune = { workspace = true, features = ["native-file-dialog"] }
+rune-kit = { workspace = true }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "146052408d01d631e93a67dfcd00de40037fb40b" }

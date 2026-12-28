@@ -1,0 +1,129 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  RUNE_REV: 146052408d01d631e93a67dfcd00de40037fb40b
+
+jobs:
+  linux-appimage:
+    name: Linux AppImage
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Linux build libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libwayland-dev libvulkan1 mesa-vulkan-drivers
+
+      - name: Rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-appimage
+          cache-on-failure: true
+
+      - name: Install rune CLI
+        run: cargo install --locked --git https://github.com/anomalyco/rune --rev "$RUNE_REV" rune-cli
+
+      - name: Install appimagetool
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o "$HOME/.local/bin/appimagetool" \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x "$HOME/.local/bin/appimagetool"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Build AppImage
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: rune bundle --package bifrost --format appimage --out-dir dist
+
+      - name: Show artifacts
+        run: ls -lh dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bifrost-linux-appimage
+          path: |
+            dist/*.AppImage
+            dist/*.bundle.json
+          if-no-files-found: error
+
+  windows-zip:
+    name: Windows portable zip
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-zip
+          cache-on-failure: true
+
+      - name: Install rune CLI
+        run: cargo install --locked --git https://github.com/anomalyco/rune --rev "$RUNE_REV" rune-cli
+
+      - name: Build Windows zip
+        run: rune bundle --package bifrost --format win-zip --icon crates/bifrost/assets/icon.ico --out-dir dist
+
+      - name: Show artifacts
+        run: ls -lh dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bifrost-windows-zip
+          path: |
+            dist/*.zip
+            dist/*.bundle.json
+          if-no-files-found: error
+
+  release:
+    name: GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux-appimage, windows-zip]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: bifrost-linux-appimage
+          path: artifacts/linux
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: bifrost-windows-zip
+          path: artifacts/windows
+
+      - name: Publish release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            artifacts/linux/*.AppImage
+            artifacts/linux/*.bundle.json
+            artifacts/windows/*.zip
+            artifacts/windows/*.bundle.json
