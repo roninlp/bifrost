@@ -11,6 +11,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -210,7 +211,7 @@ impl AppImage {
         let socket = dir.path().join("ready");
         let listener = UnixListener::bind(&socket).map_err(err)?;
         listener.set_nonblocking(true).map_err(err)?;
-        self.install(|dir| {
+        let installed = self.install(|dir| {
             let staged = updates::stage_verified(
                 File::open(&candidate).map_err(err)?,
                 &v.asset,
@@ -240,13 +241,13 @@ impl AppImage {
                 .env(READY, socket);
             supervise(&mut cmd, &listener, Duration::from_secs(45))
         })();
-        finish_launch(original, &self.path, result)
+        finish_launch(original, &self.path, installed, result)
     }
 
     fn install(
         &self,
         stage: impl FnOnce(&Path) -> Result<tempfile::NamedTempFile, String>,
-    ) -> Result<(), String> {
+    ) -> Result<(u64, u64), String> {
         let current = UpdateLock::acquire(&self.path)?;
         let meta = current.0.metadata().map_err(err)?;
         if (meta.dev(), meta.ino()) != self.identity || meta.mode() & 0o6000 != 0 {
@@ -263,7 +264,9 @@ impl AppImage {
         {
             return Err("AppImage changed during download. Restart Bifrost.".into());
         }
-        updates::replace_binary(staged, &self.path, meta.mode() & 0o777)
+        let installed = staged.as_file().metadata().map_err(err)?;
+        updates::replace_binary(staged, &self.path, meta.mode() & 0o777)?;
+        Ok((installed.dev(), installed.ino()))
     }
 }
 
@@ -279,7 +282,8 @@ pub fn acknowledge_launch() {
 }
 
 fn supervise(cmd: &mut Command, listener: &UnixListener, timeout: Duration) -> Result<(), String> {
-    let mut child = cmd.spawn().map_err(err)?;
+    // Extract-and-run may leave the runtime waiting for the actual GUI.
+    let mut child = cmd.process_group(0).spawn().map_err(err)?;
     let start = Instant::now();
     loop {
         if listener.accept().is_ok() {
@@ -291,6 +295,11 @@ fn supervise(cmd: &mut Command, listener: &UnixListener, timeout: Duration) -> R
             ));
         }
         if start.elapsed() >= timeout {
+            // The unreaped child leads its own group, so this cannot target
+            // the old launcher or a recycled PID.
+            unsafe {
+                libc::killpg(child.id() as i32, libc::SIGKILL);
+            }
             let _ = child.kill();
             let _ = child.wait();
             return Err("Timed out waiting for the updated window".into());
@@ -302,9 +311,18 @@ fn supervise(cmd: &mut Command, listener: &UnixListener, timeout: Duration) -> R
 fn finish_launch(
     original: tempfile::NamedTempFile,
     path: &Path,
+    installed: (u64, u64),
     result: Result<(), String>,
 ) -> Result<bool, String> {
     if let Err(e) = result {
+        if !path
+            .symlink_metadata()
+            .is_ok_and(|m| (m.dev(), m.ino()) == installed)
+        {
+            return Err(format!(
+                "AppImage changed during launch. Restore the .bak manually. {e}"
+            ));
+        }
         original
             .persist(path)
             .map_err(|failure| format!("Rollback failed: {failure}. Restore the .bak manually."))?;
@@ -470,9 +488,29 @@ mod tests {
                 &sock,
                 Duration::from_millis(180),
             );
-            assert!(finish_launch(original, &path, result).is_err());
+            let m = path.metadata().unwrap();
+            assert!(finish_launch(original, &path, (m.dev(), m.ino()), result).is_err());
             assert_eq!(fs::read(&path).unwrap(), b"old");
         }
+    }
+
+    #[test]
+    fn rollback_preserves_an_external_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        let installed = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        let meta = installed.as_file().metadata().unwrap();
+        let path = dir.path().join("app");
+        fs::write(&path, b"external").unwrap();
+        let error = finish_launch(
+            original,
+            &path,
+            (meta.dev(), meta.ino()),
+            Err("failed".into()),
+        )
+        .unwrap_err();
+        assert!(error.contains("changed"));
+        assert_eq!(fs::read(path).unwrap(), b"external");
     }
 
     fn release() -> ReleaseInfo {
