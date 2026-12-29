@@ -20,6 +20,7 @@ mod linux {
     };
     use std::{
         io::{self, BufRead, Read, Write},
+        os::unix::process::CommandExt,
         path::Path,
         process::{Child, Command, Stdio},
         sync::mpsc,
@@ -97,7 +98,24 @@ mod linux {
         if iface.try_exists().map_err(err)? {
             return Err("Interface name already in use".into());
         }
-        let child = Command::new(SYSTEM_CORE)
+        let mut command = Command::new(SYSTEM_CORE);
+        let supervisor = std::process::id();
+        // A killed helper cannot run Session::drop. Ask the kernel to tell
+        // sing-box to restore its routes even if the helper disappears.
+        // SAFETY: only async-signal-safe syscalls run between fork and exec.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // Close the race if our parent exited before prctl.
+                if libc::getppid() as u32 != supervisor {
+                    return Err(io::Error::from_raw_os_error(libc::ECANCELED));
+                }
+                Ok(())
+            });
+        }
+        let child = command
             .env_clear()
             .env("PATH", "/usr/bin")
             .current_dir("/")

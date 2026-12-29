@@ -418,6 +418,17 @@ node — printing only aggregate results. Default tests use local mock HTTP, UDP
 servers (and optional local-core probes when binaries exist) rather than external networks;
 speed/UDP probe isolation is verified with local sing-box configs/temp cleanup.
 
+On Linux, test the real TUN helper without changing host routes. Run as an
+unprivileged user with user namespaces, bubblewrap, iproute2, Python 3 and
+`/dev/net/tun` available. The script creates an isolated network with a dummy
+uplink and checks route restoration after cancellation, disconnect and helper
+termination. It simulates the polkit handoff inside the namespace.
+
+```sh
+cargo build --locked -p bifrost-core --bin bifrost-tun
+scripts/test-tun-helper.sh target/debug/bifrost-tun /path/to/sing-box
+```
+
 Headless scenes use deterministic synthetic data (never your config):
 
 ```sh

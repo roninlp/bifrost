@@ -17,6 +17,29 @@ use std::time::{Duration, Instant};
 
 const ASSET: &str = "bifrost-linux-x86_64.AppImage";
 
+struct UpdateLock(File);
+
+impl UpdateLock {
+    fn acquire(path: &Path) -> Result<Self, String> {
+        let file = File::open(path).map_err(err)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self(file)),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                Err("Another Bifrost session is using this AppImage".into())
+            }
+            Err(std::fs::TryLockError::Error(e)) => Err(err(e)),
+        }
+    }
+}
+
+impl Drop for UpdateLock {
+    fn drop(&mut self) {
+        // A concurrent fork can briefly hold a duplicate descriptor until
+        // exec. Closing only our copy would leave the next retry locked out.
+        let _ = self.0.unlock();
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AppImage {
     path: PathBuf,
@@ -130,14 +153,11 @@ impl AppImage {
         if verified.asset != *asset || verified.version != release.version {
             return Err("The release does not match the signed manifest".into());
         }
-        let staging = File::open(&cache).map_err(err)?;
-        staging
-            .try_lock()
-            .map_err(|_| "Another update is in progress")?;
-        if let Some(previous) = read_sequence(&cache)? {
-            if verified.sequence.last_sequence <= previous.last_sequence {
-                return Err("This update was already attempted or superseded".into());
-            }
+        let _staging = UpdateLock::acquire(&cache)?;
+        if let Some(previous) = read_sequence(&cache)?
+            && verified.sequence.last_sequence <= previous.last_sequence
+        {
+            return Err("This update was already attempted or superseded".into());
         }
         // Keep the working launcher in place until the next start. It supervises
         // the first launch, even if the new executable cannot start at all.
@@ -164,12 +184,8 @@ impl AppImage {
         if !pending.try_exists().map_err(err)? {
             return Ok(false);
         }
-        let staging = File::open(&cache).map_err(err)?;
-        staging
-            .try_lock()
-            .map_err(|_| "Another launch is updating this AppImage")?;
-        let lock = File::open(&pending).map_err(err)?;
-        let bytes = crate::bounded_body(&lock, 256 * 1024)?;
+        let _staging = UpdateLock::acquire(&cache)?;
+        let bytes = crate::bounded_body(File::open(&pending).map_err(err)?, 256 * 1024)?;
         let v = verify(&bytes, prefs.include_prerelease, &public_key()?)?;
         if !updates::is_newer_version(&v.version, updates::app_version()) {
             fs::remove_file(pending).map_err(err)?;
@@ -231,11 +247,8 @@ impl AppImage {
         &self,
         stage: impl FnOnce(&Path) -> Result<tempfile::NamedTempFile, String>,
     ) -> Result<(), String> {
-        let current = File::open(&self.path).map_err(|e| format!("Cannot open AppImage: {e}"))?;
-        current
-            .try_lock()
-            .map_err(|_| "Another update is in progress")?;
-        let meta = current.metadata().map_err(|e| e.to_string())?;
+        let current = UpdateLock::acquire(&self.path)?;
+        let meta = current.0.metadata().map_err(err)?;
         if (meta.dev(), meta.ino()) != self.identity || meta.mode() & 0o6000 != 0 {
             return Err("AppImage changed. Restart Bifrost before updating.".into());
         }
@@ -494,6 +507,16 @@ mod tests {
         r.version = "0.0.1".into();
         r.tag_name = "v0.0.1".into();
         assert!(asset_for_release(&r, false).unwrap().is_none());
+    }
+
+    #[test]
+    fn lock_releases_on_retry_even_with_a_duplicated_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = UpdateLock::acquire(dir.path()).unwrap();
+        let _duplicate = lock.0.try_clone().unwrap();
+        assert!(UpdateLock::acquire(dir.path()).is_err());
+        drop(lock);
+        let _retry = UpdateLock::acquire(dir.path()).unwrap();
     }
 
     #[test]

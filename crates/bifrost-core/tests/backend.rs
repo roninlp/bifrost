@@ -1073,9 +1073,10 @@ fn connect_reports_missing_core_cleanly_and_handles_disconnect() {
 
     // Supported profile but missing binary: Starting -> Failed cleanly.
     backend.connect(&profiles[0].id);
+    // The worker can finish before the calling thread takes its first snapshot.
     assert!(matches!(
         backend.snapshot().engine,
-        EngineStatus::Starting { .. }
+        EngineStatus::Starting { .. } | EngineStatus::Failed { .. }
     ));
     let ok = wait_until(Duration::from_secs(5), || {
         matches!(backend.snapshot().engine, EngineStatus::Failed { .. })
