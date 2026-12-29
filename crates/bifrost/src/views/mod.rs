@@ -29,7 +29,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let main: El = match state.page {
         Page::Connections => {
             let list = connections::connections_pane(state, k, &mut overlays, narrow);
-            let inspector = inspector::inspector(state, k, narrow);
+            let inspector = inspector::inspector(state, k, narrow, &mut overlays);
             row()
                 .grow(1.0)
                 .min_w(0.0)
@@ -39,7 +39,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 .child(el().w(1.0).h_full().fill(k.c.border_weak))
                 .child(inspector)
         }
-        Page::Subscriptions => subscriptions::subscriptions_pane(state, k, narrow),
+        Page::Subscriptions => subscriptions::subscriptions_pane(state, k, narrow, &mut overlays),
     };
 
     let body = col().w_full().h_full().fill(k.c.bg_base).child(

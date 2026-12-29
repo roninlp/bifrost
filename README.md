@@ -22,8 +22,8 @@ both cores. See [Quick start](#quick-start) for detection order.
 
 ### Updating the AppImage
 
-Keep the AppImage in a writable folder. Open **Updates & cores** from the sidebar,
-enable **Update this AppImage on startup** and save. This is off by default. You can
+Keep the AppImage in a writable folder. Open **Updates & cores → Update settings**
+from the sidebar, enable **Update AppImage on startup** and save. This is off by default. You can
 also check and install a release manually. Proxy-only mode waits for a connection
 before the automatic startup check. The running app stays open during installation.
 
@@ -59,7 +59,7 @@ Automatic gateway DNS needs resolvectl. Closing the control pipe ends the sessio
 
 ### Protecting saved data
 
-In **Backup & restore**, choose **Encrypt saved data with system keyring** to
+In **Backup & restore → Encryption**, choose **Encrypt saved data** to
 protect profiles, subscriptions and settings in `state.json`. This is opt-in. The
 local encryption key uses Windows Credential Manager, macOS Keychain or Linux
 Secret Service (install libsecret's `/usr/bin/secret-tool` and unlock the keyring).
@@ -122,13 +122,15 @@ the app icon is `crates/bifrost/assets/icon.{svg,png,ico}`.
   profiles as plain share links, a Base64-encoded link list, v2rayN internal `v2rayn://` URIs
   (best-effort `ProfileItem` JSON, ConfigVersion 4) or the full client config JSON
   (clipboard + private file via file picker or path input).
-- **Backup & restore** — Settings (or the sidebar database button) opens **Backup & restore**:
-  save/validate local backup files containing profiles, subscriptions, settings and policy
-  groups (versioned envelope, 0600 files) and restore with confirmation using safe Merge
-  (default, additive, keeps current settings) or Replace (stops the core, keeps local core
-  paths, proxy script path, update preferences and WebDAV account). Remote backups omit the WebDAV account.
+- **Backup & restore** — Open **Backup & restore** from Settings or the sidebar database button.
+  **Browse** selects a path. Choose **Save backup** to write a file or **Review restore**
+  to preview an import. Each tab keeps its own path. Local backups include profiles,
+  subscriptions, settings and policy groups (versioned envelope, 0600 files).
+  **Merge** adds missing entries and keeps current settings. **Replace** stops the
+  core and preserves local core paths, the proxy script path, update preferences
+  and the WebDAV account. Remote backups omit the WebDAV account.
   Use an HTTPS WebDAV endpoint without redirects. HTTP is allowed on loopback only.
-  Settings → Data also has
+  Settings → Data & statistics also has
   **Open folder** for the config directory and **Reset configuration…** with confirmation.
 - **Protocols**
   - Sing-box pool: VLESS (Reality, XTLS-Vision, TLS, WS, gRPC, HTTPUpgrade, HTTP), VMess,
@@ -248,8 +250,9 @@ the app icon is `crates/bifrost/assets/icon.{svg,png,ico}`.
   scale, English + Simplified Chinese key-chrome translation layer (sidebar, Settings section
   headings, new 3.10 dialogs; untranslated strings fall back to English), persisted layout
   orientation, double-click-to-connect toggle and window geometry.
-- **Keyboard shortcuts** — sidebar keyboard button (or Settings → Updates & shortcuts) opens the
-  shortcut list/editor with persisted custom bindings. Defaults include `Ctrl/Cmd+E`
+- **Keyboard shortcuts** — use the keyboard button in the sidebar or **Settings → Tools**.
+  Select an action and press a key combination. Press `Esc` to cancel recording or
+  `Backspace` to clear the binding. Resolve any conflicts and choose **Save**. Defaults include `Ctrl/Cmd+E`
   multi-test (real + speed + UDP), `Ctrl/Cmd+F` search, `Mod+Shift+C` connect toggle,
   `Mod+Shift+N` cycle server, `Mod+Shift+P` system proxy, `Mod+Shift+T` TUN, `Mod+Shift+R/D/L/O/H`
   for routing/DNS/logs/live views/help and `Ctrl+Alt+B` show window. Optional OS-global
@@ -262,7 +265,7 @@ the app icon is `crates/bifrost/assets/icon.{svg,png,ico}`.
   gets its own directory under `<config>/bin`. Downloads show progress and can be
   cancelled. The manager checks the version and tests a generated configuration before
   switching. Select a previous managed version to roll back, remove inactive versions
-  or browse for an existing executable. Custom feeds are under Advanced. [AppImage updates](#updating-the-appimage)
+  or browse for an existing executable. Custom feeds are under **Update settings → Release feeds**. [AppImage updates](#updating-the-appimage)
   have separate controls.
 - **Themes** — System / Light / Dark with the OpenCode design tokens
   (`rune-theme-opencode`): Inter + IBM Plex Mono, ember mark, hairline borders, semantic dots
@@ -275,6 +278,8 @@ the app icon is `crates/bifrost/assets/icon.{svg,png,ico}`.
 | ![Subscriptions](docs/screenshots/subscriptions-dark.png) | ![Add subscription](docs/screenshots/add-subscription-dark.png) |
 | **Import links** | **Settings** |
 | ![Import links](docs/screenshots/import-links-dark.png) | ![Settings](docs/screenshots/settings-dark.png) |
+| **Updates & cores** | **Keyboard shortcuts** |
+| ![Updates and cores](docs/screenshots/updates-dark.png) | ![Keyboard shortcuts](docs/screenshots/shortcuts-dark.png) |
 | **Empty state** | **Subscription error** |
 | ![Empty state](docs/screenshots/empty-dark.png) | ![Subscription error](docs/screenshots/subscription-error-dark.png) |
 | **DNS settings** | **TUN & system** |

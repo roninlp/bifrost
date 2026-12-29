@@ -88,7 +88,20 @@ pub fn kit_for(dark: bool, accent: &str) -> Kit {
         ty.text_xsmall_medium = scale_style(ty.text_xsmall_medium, scale, sans);
         ty.mono = scale_style(ty.mono, scale, mono);
     }
+    k.metrics.dialog = Some(rune_kit::DialogMetrics {
+        padding: 22.0,
+        radius: 12.0,
+        title: Some(sans_title()),
+        close_button_size: Some(rune_kit::ControlSize::Regular),
+        border_width: 1.0,
+        border_color: Some(k.c.border_weak),
+        ..rune_kit::DialogMetrics::kit(&k)
+    });
     k
+}
+
+fn sans_title() -> TextStyle {
+    sans(17.0, 620.0).lh(scaled(23.0))
 }
 
 fn scale_style(st: TextStyle, scale: f32, family: Family) -> TextStyle {

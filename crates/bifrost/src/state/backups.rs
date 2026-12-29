@@ -25,11 +25,9 @@ impl State {
                 .to_string_lossy()
                 .to_string(),
         );
+        self.restore_path = TextEdit::new("");
         self.backup_mode_idx = 0;
-        self.backup_error = None;
-        self.backup_status = None;
-        self.webdav_error = None;
-        self.webdav_status = None;
+        self.clear_backup_feedback();
         self.restore_pending = None;
         self.restore_error = None;
         self.backup_pass = TextEdit::new("");
@@ -37,8 +35,17 @@ impl State {
 
     pub fn open_backup_dialog(&mut self) {
         self.init_backup_draft();
+        self.form_page = 0;
+        self.backup_remote = false;
         self.dialog = Dialog::Backup;
         self.menu = None;
+    }
+
+    pub fn clear_backup_feedback(&mut self) {
+        self.backup_error = None;
+        self.backup_status = None;
+        self.webdav_error = None;
+        self.webdav_status = None;
     }
 
     pub fn set_backup_mode(&mut self, idx: usize) {
@@ -373,7 +380,8 @@ impl State {
         tx.save_file(options, |s: &mut State, result, _tx| match result {
             Ok(Some(path)) => {
                 s.backup_path = TextEdit::new(path.to_string_lossy().to_string());
-                s.local_backup_to_path(None);
+                s.backup_error = None;
+                s.backup_status = None;
             }
             Ok(None) => {}
             Err(e) => s.push_local_toast(
@@ -384,7 +392,7 @@ impl State {
     }
 
     pub fn load_restore_from_path(&mut self) -> bool {
-        let raw = self.backup_path.text.trim().to_string();
+        let raw = self.restore_path.text.trim().to_string();
         if raw.is_empty() {
             self.backup_error = Some("Choose a backup file path first.".into());
             return false;
@@ -429,8 +437,9 @@ impl State {
         .filter("Bifrost backup", &["json"]);
         tx.open_file(options, |s: &mut State, result, _tx| match result {
             Ok(Some(path)) => {
-                s.backup_path = TextEdit::new(path.to_string_lossy().to_string());
-                s.load_restore_from_path();
+                s.restore_path = TextEdit::new(path.to_string_lossy().to_string());
+                s.backup_error = None;
+                s.backup_status = None;
             }
             Ok(None) => {}
             Err(e) => s.push_local_toast(

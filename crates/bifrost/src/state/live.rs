@@ -38,6 +38,7 @@ impl State {
 
     pub fn open_shortcuts(&mut self) {
         self.dialog = Dialog::Shortcuts;
+        self.recording_shortcut = None;
         self.menu = None;
         self.shortcuts_error = None;
         let hk = self.snapshot.settings.hotkeys.clone();
@@ -67,6 +68,7 @@ impl State {
     }
 
     pub fn reset_shortcut_drafts(&mut self) {
+        self.recording_shortcut = None;
         self.shortcut_drafts = HOTKEY_ACTIONS
             .iter()
             .map(|action| {
@@ -77,6 +79,101 @@ impl State {
             })
             .collect();
         self.shortcuts_error = None;
+    }
+
+    pub fn edit_shortcut(&mut self, index: usize) {
+        self.shortcuts_error = None;
+        self.recording_shortcut = (self.recording_shortcut != Some(index)).then_some(index);
+    }
+
+    fn record_binding(&mut self, index: usize, binding: &str) {
+        if let Some((id, _)) = self
+            .shortcut_drafts
+            .iter()
+            .enumerate()
+            .find_map(|(i, item)| {
+                (i != index && !binding.is_empty() && item.1.text == binding).then_some(item)
+            })
+            && let Some(action) = action_by_id(id)
+        {
+            self.shortcuts_error = Some(format!(
+                "{} {}",
+                crate::i18n::t("shortcuts.used"),
+                crate::i18n::shortcut_label(action)
+            ));
+            return;
+        }
+        if let Some((_, edit)) = self.shortcut_drafts.get_mut(index) {
+            *edit = TextEdit::new(display_binding(binding));
+        }
+        self.recording_shortcut = None;
+        self.shortcuts_error = None;
+    }
+
+    /// Intercept only while the user is recording. Escape cancels the recording
+    /// before the dialog can close, and Tab stays available for focus traversal.
+    pub fn capture_shortcut(
+        &mut self,
+        event: &rune::KeyEvent,
+        physical: Option<rune::PhysicalKeyCode>,
+        repeat: bool,
+    ) -> bool {
+        use rune::{Key, Mods};
+        let Some(index) = self.recording_shortcut else {
+            return false;
+        };
+        if self.dialog != Dialog::Shortcuts {
+            return false;
+        }
+        if repeat {
+            return true;
+        }
+        if event.key == Key::Tab && matches!(event.mods, Mods::NONE | Mods::SHIFT) {
+            self.edit_shortcut(index);
+            return false;
+        }
+        if event.mods.is_empty() {
+            match event.key {
+                Key::Escape => {
+                    self.edit_shortcut(index);
+                    return true;
+                }
+                Key::Backspace | Key::Delete => {
+                    self.record_binding(index, "");
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        // Physical keys match Rune's global accelerators on non-US layouts.
+        // Headless input and virtual keyboards can provide a logical key only.
+        let chord = physical
+            .and_then(|code| rune::Shortcut::from_physical_key(code, event.mods).ok())
+            .or_else(|| {
+                let input = Self::hotkey_input_from_event(event)?;
+                let mut raw = String::new();
+                for (held, modifier) in [
+                    (input.ctrl, "ctrl+"),
+                    (input.alt, "alt+"),
+                    (input.shift, "shift+"),
+                    (input.meta, "super+"),
+                ] {
+                    if held {
+                        raw.push_str(modifier);
+                    }
+                }
+                raw.push_str(if input.key == "+" { "plus" } else { &input.key });
+                raw.parse::<rune::Shortcut>().ok()
+            });
+        let Some(raw) = chord
+            .filter(|s| s.require_modifier().is_ok())
+            .and_then(|s| normalize_binding(&s.to_string()).ok())
+        else {
+            self.shortcuts_error = Some(crate::i18n::t("shortcuts.invalid").into());
+            return true;
+        };
+        self.record_binding(index, &raw);
+        true
     }
 
     pub fn save_shortcuts(&mut self) -> bool {
@@ -92,7 +189,7 @@ impl State {
                     bindings.insert(id.clone(), norm);
                 }
                 Err(e) => {
-                    let label = action_by_id(id).map(|a| a.label).unwrap_or(id.as_str());
+                    let label = action_by_id(id).map(crate::i18n::shortcut_label).unwrap_or(id.as_str());
                     self.shortcuts_error = Some(format!("{label}: {e}"));
                     return false;
                 }
@@ -108,10 +205,10 @@ impl State {
         if !conflicts.is_empty() {
             let names: Vec<&str> = conflicts
                 .iter()
-                .filter_map(|id| action_by_id(id).map(|a| a.label))
+                .filter_map(|id| action_by_id(id).map(crate::i18n::shortcut_label))
                 .collect();
             self.shortcuts_error = Some(format!(
-                "Conflicting shortcuts: {} — each binding must be unique.",
+                "Conflicting shortcuts for {}. Choose a different combination.",
                 names.join(", ")
             ));
             return false;
@@ -119,7 +216,9 @@ impl State {
         self.shortcuts_error = None;
         let mut settings = self.snapshot.settings.clone();
         settings.hotkeys = hk;
-        self.apply_settings_change(settings, "Keyboard shortcuts saved", true);
+        // An explicit Save also retries registrations denied by the desktop.
+        self.registered_hotkeys = None;
+        self.apply_settings_change(settings, crate::i18n::t("shortcuts.saved"), true);
         true
     }
 
@@ -127,6 +226,7 @@ impl State {
     pub fn hotkey_input_from_event(event: &rune::KeyEvent) -> Option<HotkeyInput> {
         use rune::Key;
         let key = match &event.key {
+            Key::Command(' ') => "space".into(),
             Key::Command(c) => c.to_ascii_lowercase().to_string(),
             Key::Text(t) => {
                 let trimmed = t.trim();
@@ -157,7 +257,7 @@ impl State {
             _ => return None,
         };
         let (ctrl, meta) = if cfg!(target_os = "macos") {
-            (event.mods.ctrl && !event.mods.cmd, event.mods.cmd)
+            (event.mods.ctrl, event.mods.cmd || event.mods.logo)
         } else {
             (event.mods.ctrl || event.mods.cmd, event.mods.logo)
         };
@@ -273,16 +373,22 @@ impl State {
         let Some(handle) = self.app_handle.clone() else {
             return;
         };
+        // Avoid releasing and re-grabbing OS shortcuts on every settings change
+        // (including the proxy and TUN shortcuts themselves).
+        let hk = &self.snapshot.settings.hotkeys;
+        if self.registered_hotkeys.as_ref() == Some(hk) {
+            return;
+        }
+        self.registered_hotkeys = Some(hk.clone());
         for (_, id) in self.hotkey_ids.drain() {
             let _ = handle.unregister_shortcut(id);
         }
-        let hk = self.snapshot.settings.hotkeys.clone();
         if !hk.global_enabled {
             return;
         }
         let mut errors: Vec<String> = Vec::new();
         for action in HOTKEY_ACTIONS.iter().filter(|a| a.global) {
-            let Some(binding) = effective_binding(&hk, action.id) else {
+            let Some(binding) = effective_binding(hk, action.id) else {
                 continue;
             };
             let shortcut: rune::Shortcut = match binding.parse() {
@@ -294,6 +400,14 @@ impl State {
             };
             let action_id = action.id.to_string();
             let handler = move |s: &mut State, tx: &mut Tx| {
+                // Some OS backends consume the key before Rune sees it. Never
+                // toggle a connection while the user is editing its binding.
+                if s.dialog == Dialog::Shortcuts {
+                    if let Some(idx) = s.recording_shortcut {
+                        s.record_binding(idx, &binding);
+                    }
+                    return;
+                }
                 s.trigger_hotkey_by_id(&action_id, tx);
             };
             match handle.register_shortcut_named(
@@ -308,23 +422,27 @@ impl State {
                 Err(e) => errors.push(format!("{}: {e}", action.label)),
             }
         }
-        if !errors.is_empty() {
-            self.push_local_toast(
-                NoticeKind::Warning,
-                format!("Global shortcuts unavailable: {}", errors.join("; ")),
-            );
+        if let Some(first) = errors.first() {
+            let message = if errors.len() == 1 {
+                format!("Global shortcut unavailable. {first}")
+            } else {
+                format!("{} global shortcuts unavailable. {first}", errors.len())
+            };
+            self.push_local_toast(NoticeKind::Warning, message);
         }
     }
 
     /// Input adapter for the in-app key handler in `main.rs`.
     pub fn handle_in_app_hotkey(&mut self, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
-        if self.dialog != Dialog::None {
+        if self.dialog != Dialog::None || self.menu.is_some() {
             return false;
         }
         let Some(action) = self.match_in_app_hotkey(event) else {
             return false;
         };
-        self.trigger_hotkey_action(action, tx);
+        if !tx.key_repeat() {
+            self.trigger_hotkey_action(action, tx);
+        }
         true
     }
 

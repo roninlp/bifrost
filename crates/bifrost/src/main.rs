@@ -70,6 +70,9 @@ fn main() {
             views::view,
         )
     })
+    .on_key_capture(|state: &mut State, event, tx| {
+        state.capture_shortcut(event, tx.physical_key(), tx.key_repeat())
+    })
     .on_quit(|state: &mut State, _tx: &mut Tx| state.shutdown())
     .on_close_request(|state: &mut State, _tx: &mut Tx| {
         if state.hide_to_tray() {
@@ -117,7 +120,7 @@ fn poll(state: &mut State, clock: f64, tx: &mut Tx) -> bool {
 }
 
 fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if event.key == Key::Escape {
+    if event.key == Key::Escape && event.mods.is_empty() {
         if state.menu.is_some() {
             state.menu = None;
             return true;

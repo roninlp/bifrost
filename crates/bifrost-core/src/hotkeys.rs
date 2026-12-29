@@ -166,6 +166,7 @@ fn normalize_key(raw: &str) -> Result<String, String> {
         "minus" => "-",
         "equal" => "=",
         "plus" => "+",
+        "quote" => "'",
         "bracketleft" => "[",
         "bracketright" => "]",
         "backquote" | "grave" => "`",
@@ -274,7 +275,10 @@ fn format_chord(c: &HotkeyChord) -> String {
             "Meta".to_string()
         });
     }
-    let key = if c.key.len() == 1 {
+    // A literal + is also the chord separator. Keep the name round-trippable.
+    let key = if c.key == "+" {
+        "Plus".to_string()
+    } else if c.key.len() == 1 {
         c.key.to_ascii_uppercase()
     } else {
         match c.key.as_str() {
@@ -423,6 +427,9 @@ mod tests {
         assert_eq!(normalize_binding("shift+ctrl+alt+b").unwrap(), "Ctrl+Alt+Shift+B");
         assert_eq!(normalize_binding("f5").unwrap(), "F5");
         assert_eq!(normalize_binding("ctrl+slash").unwrap(), "Ctrl+/");
+        assert_eq!(normalize_binding("ctrl+quote").unwrap(), "Ctrl+'");
+        let plus = normalize_binding("ctrl+plus").unwrap();
+        assert_eq!(normalize_binding(&plus).unwrap(), plus);
         assert!(parse_binding("").is_err());
         assert!(parse_binding("ctrl+").is_err());
         assert!(parse_binding("e").is_err());

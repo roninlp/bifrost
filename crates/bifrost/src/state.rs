@@ -73,6 +73,7 @@ pub enum Dialog {
     RenameProfile(String),
     ConfirmDeleteSub(String),
     ConfirmDeleteProfile(String),
+    ConfirmBatchDelete,
     Share,
     Export,
     Backup,
@@ -84,11 +85,17 @@ pub enum Dialog {
     Updates,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MenuKind {
     Test,
     Add,
     BatchMove,
+    BatchTest,
+    BatchOrder,
+    Inspector,
+    Subscription(String),
+    ServerProtocol,
+    ServerGroup,
 }
 
 /// View of a latency entry, decoupled from the core enum so views stay simple.
@@ -1155,6 +1162,7 @@ pub struct UpdateJob {
 }
 
 mod updates;
+pub use updates::UpdatesPage;
 mod backups;
 mod exports;
 mod live;
@@ -1172,6 +1180,8 @@ pub struct State {
     pub search: TextEdit,
     pub dialog: Dialog,
     pub menu: Option<MenuKind>,
+    pub regex_visible: bool,
+    pub inspector_page: usize,
 
     // Dialog fields
     pub sub_name: TextEdit,
@@ -1198,6 +1208,7 @@ pub struct State {
     pub share_qr: Option<rune::Pixels>,
     pub export_draft: ExportDraft,
     pub backup_path: TextEdit,
+    pub restore_path: TextEdit,
     pub backup_mode_idx: usize,
     pub backup_pass: TextEdit,
     pub local_backup_busy: bool,
@@ -1232,12 +1243,17 @@ pub struct State {
     pub shortcuts_in_app: bool,
     pub shortcuts_global: bool,
     pub shortcuts_error: Option<String>,
+    pub recording_shortcut: Option<usize>,
+    registered_hotkeys: Option<HotkeySettings>,
     pub updates_app_url: TextEdit,
     pub updates_sing_url: TextEdit,
     pub updates_xray_url: TextEdit,
     pub updates_prerelease: bool,
     pub updates_auto: bool,
-    pub advanced_feeds: bool,
+    pub updates_page: UpdatesPage,
+    pub preferences_page: usize,
+    pub form_page: usize,
+    pub backup_remote: bool,
     pub managed_cores: HashMap<CoreKind, Vec<bifrost_core::cores::Installation>>,
     pub confirm_remove: Option<PathBuf>,
     pub updates_focus: Option<CoreKind>,
@@ -1398,6 +1414,8 @@ impl State {
             search: TextEdit::new(""),
             dialog: Dialog::None,
             menu: None,
+            regex_visible: false,
+            inspector_page: 0,
             sub_name: TextEdit::new(""),
             sub_url: TextEdit::new(""),
             sub_error: None,
@@ -1420,6 +1438,7 @@ impl State {
             share_qr: None,
             export_draft: ExportDraft::default(),
             backup_path: TextEdit::new(""),
+            restore_path: TextEdit::new(""),
             backup_mode_idx: 0,
             backup_pass: TextEdit::new(""),
             local_backup_busy: false,
@@ -1452,12 +1471,17 @@ impl State {
             shortcuts_in_app: true,
             shortcuts_global: false,
             shortcuts_error: None,
+            recording_shortcut: None,
+            registered_hotkeys: None,
             updates_app_url: TextEdit::new(""),
             updates_sing_url: TextEdit::new(""),
             updates_xray_url: TextEdit::new(""),
             updates_prerelease: false,
             updates_auto: false,
-            advanced_feeds:false,
+            updates_page: Default::default(),
+            preferences_page: 0,
+            form_page: 0,
+            backup_remote: false,
             managed_cores:HashMap::new(),
             confirm_remove:None,
             updates_focus: None,
@@ -1590,6 +1614,8 @@ impl State {
                 if rev != self.revision {
                     self.revision = rev;
                     self.snapshot = b.snapshot();
+                    // A restore or reset may change shortcuts outside the editor.
+                    self.sync_hotkeys();
                     changed = true;
                 }
             }
@@ -1939,6 +1965,11 @@ impl State {
         self.page = Page::Connections;
         self.group = GroupFilter::All;
         self.search = TextEdit::new("");
+        self.regex_visible = false;
+        self.inspector_page = 0;
+        self.form_page = 0;
+        self.preferences_page = 0;
+        self.backup_remote = false;
         self.dialog = Dialog::None;
         self.row_guard_until = 0.0;
         self.menu = None;
@@ -1982,6 +2013,7 @@ impl State {
         self.clash_last_conn_refresh = 0.0;
         self.clash_last_proxy_refresh = 0.0;
         self.shortcut_drafts.clear();
+        self.recording_shortcut = None;
         self.shortcuts_error = None;
         self.updates_job = None;
         self.updates_error = None;
@@ -3275,6 +3307,7 @@ impl State {
         base.tls = bifrost_core::TlsMode::Tls;
         let sub = self.group_sub_id().map(str::to_string);
         self.server_draft = ServerDraft::new(&base, sub);
+        self.form_page = 0;
         self.dialog = Dialog::ServerForm(None);
         self.menu = None;
     }
@@ -3284,11 +3317,13 @@ impl State {
             return;
         };
         self.server_draft = ServerDraft::from_profile(&p);
+        self.form_page = 0;
         self.dialog = Dialog::ServerForm(Some(id.to_string()));
         self.menu = None;
     }
 
     pub fn open_view_dialog(&mut self) {
+        self.form_page = 0;
         self.dialog = Dialog::View;
         self.menu = None;
     }
@@ -3335,6 +3370,12 @@ impl State {
         let profile = match self.server_draft.build_profile() {
             Ok(p) => p,
             Err(e) => {
+                if self.server_draft.protocol() != Protocol::Custom
+                    && (self.server_draft.address.text.trim().is_empty()
+                        || !matches!(self.server_draft.port.text.trim().parse::<u16>(), Ok(1..)))
+                {
+                    self.form_page = 0;
+                }
                 self.server_draft.error = Some(e);
                 return false;
             }
@@ -4173,6 +4214,7 @@ impl State {
     }
 
     pub fn open_settings(&mut self) {
+        self.preferences_page = 0;
         self.dialog = Dialog::Settings;
         self.menu = None;
         self.init_settings_draft();
@@ -4195,10 +4237,12 @@ impl State {
 
     /// Closes the active dialog and briefly shields the list from the dismissing click.
     fn end_dialog(&mut self) {
+        self.menu = None;
         if matches!(self.dialog, Dialog::Backup | Dialog::ConfirmRestore) {
             self.backup_pass = TextEdit::new("");
             self.webdav_pass = TextEdit::new("");
         }
+        self.recording_shortcut = None;
         self.dialog = Dialog::None;
         self.row_guard_until = self.clock + 0.45;
     }
@@ -6124,6 +6168,7 @@ mod tests {
         // Invalid headers JSON / regex / URL list / convert target+URL keep the dialog open.
         s.sub_edit.headers_json = TextEdit::new("{bad");
         assert!(!s.submit_edit_sub());
+        assert_eq!(s.form_page, 1);
         assert!(s.sub_edit.error.as_deref().unwrap_or("").contains("Headers JSON"));
         s.sub_edit.headers_json = TextEdit::new(r#"{"X-Token":"ok"}"#);
         s.sub_edit.filter = TextEdit::new("(");
@@ -6132,7 +6177,10 @@ mod tests {
         s.sub_edit.filter = TextEdit::new("Tokyo");
         s.sub_edit.urls = TextEdit::new("ftp://bad.example/sub");
         assert!(!s.submit_edit_sub());
-        assert!(s.sub_edit.error.as_deref().unwrap_or("").contains("URL"));
+        assert_eq!(s.form_page, 0);
+        let message = s.sub_edit.error.as_deref().unwrap();
+        assert!(message.contains("URL"));
+        assert!(!message.contains("bad.example"));
         s.sub_edit.urls = TextEdit::new(
             "https://a.example/sub\nhttps://b.example/sub",
         );
@@ -6319,6 +6367,66 @@ mod tests {
     }
 
     #[test]
+    fn shortcut_capture_handles_conflicts_cancel_clear_and_save() {
+        use rune::{Key, KeyEvent, Mods, PhysicalKeyCode};
+
+        let mut s = State::new();
+        s.demo = true;
+        s.load_demo_data(true);
+        s.open_shortcuts();
+        let idx = HOTKEY_ACTIONS
+            .iter()
+            .position(|a| a.id == "multi_test")
+            .unwrap();
+        let key = |key, mods| KeyEvent { key, mods };
+        let escape = key(Key::Escape, Mods::NONE);
+        assert!(!s.capture_shortcut(&escape, None, false));
+        s.edit_shortcut(idx);
+        assert!(s.capture_shortcut(&key(Key::Command('f'), Mods::CMD), None, false));
+        assert!(s.shortcuts_error.is_some());
+        assert_eq!(s.recording_shortcut, Some(idx));
+        assert_eq!(s.shortcut_drafts[idx].1.text, display_binding("Mod+E"));
+        assert!(s.capture_shortcut(&escape, None, false));
+        assert_eq!(s.dialog, Dialog::Shortcuts);
+        assert_eq!(s.recording_shortcut, None);
+        assert!(s.shortcuts_error.is_none());
+
+        s.edit_shortcut(idx);
+        assert!(s.capture_shortcut(&key(Key::Text("x".into()), Mods::NONE), None, false));
+        assert!(s.shortcuts_error.is_some());
+        assert!(s.capture_shortcut(&key(Key::Backspace, Mods::NONE), None, false));
+        assert!(s.shortcut_drafts[idx].1.text.is_empty());
+        assert!(s.save_shortcuts());
+        assert!(effective_binding(&s.snapshot.settings.hotkeys, "multi_test").is_none());
+
+        s.edit_shortcut(idx);
+        assert!(s.capture_shortcut(&key(Key::Function(7), Mods::NONE), None, true));
+        assert_eq!(s.recording_shortcut, Some(idx));
+        assert!(s.capture_shortcut(
+            &key(Key::Text("m".into()), Mods::ALT),
+            Some(PhysicalKeyCode::KeyM),
+            false
+        ));
+        assert_eq!(s.shortcut_drafts[idx].1.text, "Alt+M");
+        assert!(s.save_shortcuts());
+        s.edit_shortcut(idx);
+        assert!(!s.capture_shortcut(&key(Key::Tab, Mods::NONE), None, false));
+        assert_eq!(s.recording_shortcut, None);
+        s.edit_shortcut(idx);
+        assert!(s.capture_shortcut(&key(Key::Function(7), Mods::NONE), None, false));
+        assert_eq!(s.shortcut_drafts[idx].1.text, "F7");
+        s.close_dialog();
+        s.open_shortcuts();
+        assert_eq!(s.shortcut_drafts[idx].1.text, "Alt+M");
+        assert_eq!(
+            State::hotkey_input_from_event(&key(Key::Command(' '), Mods::CMD))
+                .unwrap()
+                .key,
+            "space"
+        );
+    }
+
+    #[test]
     fn ui_logging_clash_shortcuts_updates_and_settings_310() {
         let mut s = State::new();
         s.demo = true;
@@ -6445,7 +6553,7 @@ mod tests {
         };
         assert_eq!(s.match_in_app_hotkey(&alt_m).map(|a| a.id), Some("multi_test"));
         s.reset_shortcut_drafts();
-        assert_eq!(s.shortcut_drafts[idx].1.text, "Ctrl+E");
+        assert_eq!(s.shortcut_drafts[idx].1.text, display_binding("Mod+E"));
 
         // ---- Updates dialog demo interactions ----
         s.open_updates();

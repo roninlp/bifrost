@@ -1,49 +1,102 @@
 use super::*;
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum UpdatesPage {
+    #[default]
+    Overview,
+    Preferences,
+    Feeds,
+    App,
+    Core(CoreKind),
+}
+
 impl State {
     // ---- Updates & cores --------------------------------------------------
 
     pub fn open_updates(&mut self) {
         self.dialog = Dialog::Updates;
         self.menu = None;
-        let u = self.snapshot.settings.updates.clone();
-        self.updates_app_url = TextEdit::new(u.app_update_url.clone());
-        self.updates_sing_url = TextEdit::new(u.sing_box_update_url.clone());
-        self.updates_xray_url = TextEdit::new(u.xray_update_url.clone());
         self.updates_focus = None;
-        self.advanced_feeds = false;
+        self.updates_page = UpdatesPage::Overview;
+        self.reset_update_draft();
         self.refresh_installations();
-        self.updates_auto = u.auto_check;
-        self.updates_prerelease = u.include_prerelease;
-        self.updates_use_proxy = u.use_proxy;
         let cores = &self.snapshot.cores;
         for kind in [CoreKind::SingBox, CoreKind::Xray] {
-            self.updates_core
-                .entry(core_state_key(kind).to_string())
-                .or_default()
-                .path = match kind {
+            let path = match kind {
                 CoreKind::SingBox => cores.sing_box.clone(),
                 CoreKind::Xray => cores.xray.clone(),
             };
+            let entry = self
+                .updates_core
+                .entry(core_state_key(kind).to_string())
+                .or_default();
+            if entry.path != path {
+                *entry = UpdateCoreState {
+                    path,
+                    ..Default::default()
+                };
+            }
         }
         if self.demo {
             self.populate_demo_updates();
         }
     }
 
-    pub(super) fn populate_demo_updates(&mut self) {
+    fn reset_update_draft(&mut self) {
+        let u = &self.snapshot.settings.updates;
+        self.updates_app_url = TextEdit::new(u.app_update_url.clone());
+        self.updates_sing_url = TextEdit::new(u.sing_box_update_url.clone());
+        self.updates_xray_url = TextEdit::new(u.xray_update_url.clone());
+        self.updates_auto = u.auto_check;
+        self.updates_prerelease = u.include_prerelease;
+        self.updates_use_proxy = u.use_proxy;
+    }
+
+    pub fn show_updates_page(&mut self, page: UpdatesPage) {
+        // Leaving preferences without saving must not silently apply the
+        // edited URLs on the next check or download.
+        if self.updates_page == UpdatesPage::Preferences && page == UpdatesPage::Overview {
+            self.reset_update_draft();
+        }
+        self.confirm_remove = None;
+        if self.updates_job.is_none() {
+            self.updates_status = None;
+            self.updates_error = None;
+        }
+        self.updates_page = page;
+    }
+
+    pub fn save_update_preferences(&mut self) {
+        if self.updates_job.is_none() && self.save_updates_settings() {
+            self.show_updates_page(UpdatesPage::Overview);
+            self.updates_status = Some(crate::i18n::t("updates.saved").into());
+        }
+    }
+
+    pub fn update_entry(&self, kind: CoreKind) -> Option<&UpdateCoreState> {
+        self.updates_core.get(core_state_key(kind))
+    }
+
+    fn demo_app_update(&mut self) {
         let current = bifrost_core::app_version().to_string();
+        let major = env!("CARGO_PKG_VERSION_MAJOR");
+        let minor = env!("CARGO_PKG_VERSION_MINOR").parse::<u64>().unwrap();
+        let next = format!("{major}.{}.0", minor + 1);
         let info = AppUpdateInfo {
             current_version: current.clone(),
-            latest_version: "0.4.0".to_string(),
+            latest_version: next.clone(),
             newer: true,
-            url: "https://github.com/roninlp/bifrost/releases/tag/v0.4.0".to_string(),
+            url: "https://github.com/roninlp/bifrost/releases".to_string(),
             notes: "Demo release notes: logging, live Clash views, i18n and shortcut polish."
                 .to_string(),
             prerelease: false,
         };
-        self.updates_app_status = Some(format!("Update available: {current} → 0.4.0 (demo)"));
+        self.updates_app_status = Some(format!("Update available: {current} → {next} (demo)"));
         self.updates_app_info = Some(info);
+    }
+
+    pub(super) fn populate_demo_updates(&mut self) {
+        self.demo_app_update();
         if let Some(entry) = self.updates_core.get_mut(core_state_key(CoreKind::SingBox)) {
             entry.current_version = Some("1.13.19".into());
             entry.latest_version = Some("1.13.19".into());
@@ -54,8 +107,7 @@ impl State {
             entry.latest_version = Some("26.7.28".into());
             entry.status = Some("Up to date (demo)".into());
         }
-        self.updates_status =
-            Some("Demo update status — no network requests are made in demo mode.".into());
+        self.updates_status = None;
     }
 
     pub fn save_updates_settings(&mut self) -> bool {
@@ -294,6 +346,8 @@ impl State {
             PathBuf::from(&settings.xray_path),
             PathBuf::from(&settings.sing_box_path),
         ]);
+        self.updates_error = None;
+        self.updates_status = Some(format!("Removing {}…", kind.label()));
         self.spawn_update_job(move || {
             UpdateJobResult::Removed(bifrost_core::cores::remove(&root, kind, &path, &active))
         });
@@ -301,8 +355,9 @@ impl State {
 
     pub fn check_app_update_now(&mut self) {
         if self.demo {
-            self.populate_demo_updates();
-            self.push_local_toast(NoticeKind::Info, "App update check simulated (demo)");
+            self.demo_app_update();
+            self.updates_status = None;
+            self.updates_error = None;
             return;
         }
         if !self.save_updates_settings() {
@@ -310,9 +365,7 @@ impl State {
         }
         let settings = self.snapshot.settings.clone();
         let proxy = self.update_proxy_url(&settings);
-        self.updates_app_info = None;
-        self.updates_app_status = None;
-        self.updates_status = Some("Checking Bifrost release feed…".into());
+        self.updates_status = Some("Checking Bifrost…".into());
         self.spawn_update_job(move || {
             UpdateJobResult::App(bifrost_core::check_app_update(
                 &settings.updates,
@@ -342,7 +395,8 @@ impl State {
                     digest: Some(format!("sha256:{}", "0".repeat(64))),
                 });
             }
-            self.push_local_toast(NoticeKind::Info, "Core update check simulated (demo)");
+            self.updates_status = None;
+            self.updates_error = None;
             return;
         }
         if !self.save_updates_settings() {
@@ -350,13 +404,7 @@ impl State {
         }
         let settings = self.snapshot.settings.clone();
         let proxy = self.update_proxy_url(&settings);
-        if let Some(entry) = self.updates_core.get_mut(core_state_key(kind)) {
-            *entry = UpdateCoreState {
-                path: entry.path.take(),
-                ..Default::default()
-            };
-        }
-        self.updates_status = Some(format!("Checking {} release feed…", kind.label()));
+        self.updates_status = Some(format!("Checking {}…", kind.label()));
         self.spawn_update_job(move || {
             let current = bifrost_core::find_core(kind, &settings)
                 .ok()
@@ -390,7 +438,8 @@ impl State {
                     entry.downloaded = Some(dl);
                 }
             }
-            self.push_local_toast(NoticeKind::Info, "Core download simulated (demo)");
+            self.updates_status = None;
+            self.updates_error = None;
             return;
         }
         if !self.save_updates_settings() {
@@ -414,7 +463,7 @@ impl State {
         }
         let dir = bifrost_core::updates_dir(&self.config_dir);
         self.updates_error = None;
-        self.updates_status = Some(format!("Downloading {}…", asset.name));
+        self.updates_status = Some(format!("Downloading {}…", kind.label()));
         self.spawn_transfer(move |progress| {
             let result = bifrost_core::updates::download_core_tracked(
                 &asset,
@@ -442,8 +491,13 @@ impl State {
                 }
                 entry.status = Some(format!("Selected {} (demo)", display_path(&target)));
                 entry.path = Some(target);
+                entry.current_version = entry.latest_version.clone();
+                entry.downloaded = None;
+                entry.asset = None;
+                entry.newer = false;
             }
-            self.push_local_toast(NoticeKind::Info, "Core install simulated (demo)");
+            self.updates_status = None;
+            self.updates_error = None;
             return;
         }
         let Some(entry) = self.updates_core.get(core_state_key(kind)).cloned() else {
@@ -474,7 +528,8 @@ impl State {
             b.update_geo_sources();
             self.push_local_toast(NoticeKind::Info, "Geo update started in background");
         }
-        self.updates_status = Some("Geo sources / rule sets download started.".into());
+        self.updates_error = None;
+        self.updates_status = None;
     }
 
     pub(super) fn handle_update_result(&mut self, result: UpdateJobResult) {
@@ -552,7 +607,8 @@ impl State {
                     ));
                 }
                 self.updates_error = None;
-                self.updates_status = Some(format!("{} check complete", info.kind.label()));
+                entry.downloaded = None;
+                self.updates_status = None;
             }
             UpdateJobResult::Core(Err(e)) => {
                 self.updates_error = Some(e);
@@ -571,7 +627,7 @@ impl State {
                 );
                 entry.status = Some(msg.clone());
                 entry.downloaded = Some(dl);
-                self.updates_status = Some(msg);
+                self.updates_status = None;
                 self.updates_error = None;
             }
             UpdateJobResult::Downloaded(Err(e)) => {
@@ -591,11 +647,12 @@ impl State {
                 let path = checked.path;
                 let text = path.to_string_lossy().to_string();
                 if let Some(entry) = self.updates_core.get_mut(core_state_key(kind)) {
-                    entry.path = Some(path.clone());
-                    entry.current_version = Some(checked.version);
-                    entry.asset = None;
-                    entry.downloaded = None;
-                    entry.status = Some(format!("Selected {}", display_path(&path)));
+                    *entry = UpdateCoreState {
+                        path: Some(path.clone()),
+                        current_version: Some(checked.version),
+                        status: Some(format!("Selected {}", display_path(&path))),
+                        ..Default::default()
+                    };
                 }
                 let mut settings = self.snapshot.settings.clone();
                 match kind {
@@ -603,11 +660,7 @@ impl State {
                     CoreKind::Xray => settings.xray_path = text.clone(),
                 }
                 self.apply_settings_change(settings, &format!("{} selected", kind.label()), true);
-                self.updates_status = Some(format!(
-                    "{} selected at {}",
-                    kind.label(),
-                    display_path(&path)
-                ));
+                self.updates_status = Some(format!("{} selected", kind.label()));
                 self.updates_error = None;
             }
             UpdateJobResult::Installed(_kind, Err(e)) => {
@@ -615,5 +668,59 @@ impl State {
                 self.updates_status = None;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn demo() -> State {
+        let mut state = State::new();
+        state.demo = true;
+        state.load_demo_data(true);
+        state.open_updates();
+        state
+    }
+
+    #[test]
+    fn leaving_preferences_discards_edits_but_leaving_the_feed_editor_keeps_the_draft() {
+        let mut s = demo();
+        let original = s.snapshot.settings.updates.clone();
+        s.show_updates_page(UpdatesPage::Preferences);
+        s.updates_use_proxy = !original.use_proxy;
+        s.show_updates_page(UpdatesPage::Feeds);
+        s.updates_app_url = TextEdit::new("https://example.test/bifrost");
+        s.show_updates_page(UpdatesPage::Preferences);
+        assert_eq!(s.updates_app_url.text, "https://example.test/bifrost");
+        s.show_updates_page(UpdatesPage::Overview);
+        assert_eq!(s.updates_app_url.text, original.app_update_url);
+        assert_eq!(s.updates_use_proxy, original.use_proxy);
+        assert_eq!(s.snapshot.settings.updates, original);
+        s.show_updates_page(UpdatesPage::Preferences);
+        s.updates_use_proxy = !original.use_proxy;
+        s.save_update_preferences();
+        assert!(s.updates_page == UpdatesPage::Overview);
+        assert_ne!(s.snapshot.settings.updates.use_proxy, original.use_proxy);
+    }
+
+    #[test]
+    fn selecting_a_different_core_clears_the_previous_download_and_release() {
+        let mut s = demo();
+        let kind = CoreKind::SingBox;
+        s.check_core_update_now(kind);
+        s.download_core_update_now(kind);
+        assert!(s.update_entry(kind).unwrap().downloaded.is_some());
+        s.handle_update_result(UpdateJobResult::Installed(
+            kind,
+            Ok(bifrost_core::cores::Installation {
+                path: "/test/sing-box".into(),
+                version: "1.13.21".into(),
+            }),
+        ));
+        let selected = s.update_entry(kind).unwrap();
+        assert_eq!(selected.current_version.as_deref(), Some("1.13.21"));
+        assert!(selected.asset.is_none() && selected.downloaded.is_none());
+        assert!(selected.latest_version.is_none() && !selected.newer);
     }
 }

@@ -2,6 +2,7 @@ use super::*;
 
 impl State {
     pub fn open_routing(&mut self) {
+        self.preferences_page = 0;
         self.dialog = Dialog::Routing;
         self.menu = None;
         self.routing_draft = RoutingDraft::from_settings(&self.snapshot.settings);
@@ -420,6 +421,7 @@ impl State {
     }
 
     pub fn open_dns(&mut self) {
+        self.preferences_page = 0;
         self.dialog = Dialog::Dns;
         self.menu = None;
         self.dns_draft = DnsDraft::from_settings(&self.snapshot.settings);
@@ -588,6 +590,7 @@ impl State {
     // ---------------------------------------------------------------------
 
     pub fn open_integration(&mut self) {
+        self.preferences_page = 0;
         self.dialog = Dialog::Integration;
         self.menu = None;
         self.integration_draft = IntegrationDraft::from_settings(&self.snapshot.settings);
@@ -857,6 +860,7 @@ impl State {
         };
         self.sub_edit = SubEditDraft::from_subscription(sub);
         self.sub_edit.name.focused = true;
+        self.form_page = 0;
         self.dialog = Dialog::EditSub(id.to_owned());
         self.menu = None;
     }
@@ -876,6 +880,8 @@ impl State {
             self.sub_edit.error = Some("Subscription not found.".into());
             return false;
         };
+        // Keep the invalid field visible even if Save was pressed on another page.
+        self.form_page = 0;
         let name = self.sub_edit.name.text.trim().to_owned();
         if name.is_empty() {
             self.sub_edit.error = Some("Subscription name can't be empty.".into());
@@ -891,10 +897,9 @@ impl State {
                 self.sub_edit.error = Some("Enter at least one subscription URL.".into());
                 return false;
             }
-            for u in &urls {
+            for (index, u) in urls.iter().enumerate() {
                 if let Err(msg) = theme::validate_sub_url(u) {
-                    self.sub_edit.error =
-                        Some(format!("Subscription URL list: {msg} (in “{u}”)"));
+                    self.sub_edit.error = Some(format!("URL {} · {msg}", index + 1));
                     return false;
                 }
             }
@@ -913,13 +918,22 @@ impl State {
                 return false;
             }
         }
+        let sort = match self.sub_edit.sort.text.trim().parse::<u32>() {
+            Ok(v) => v,
+            Err(_) => {
+                self.sub_edit.error = Some("Sort order must be a non-negative integer.".into());
+                return false;
+            }
+        };
         let filter = self.sub_edit.filter.text.trim().to_owned();
         if let Err(e) = compile_remarks_filter(&filter) {
+            self.form_page = 1;
             self.sub_edit.error = Some(format!("Filter regex: {e}"));
             return false;
         }
         let headers_json = self.sub_edit.headers_json.text.trim().to_owned();
         if let Err(e) = parse_extra_headers_json(&headers_json) {
+            self.form_page = 1;
             self.sub_edit.error = Some(format!("Headers JSON: {e}"));
             return false;
         }
@@ -930,6 +944,7 @@ impl State {
         let convert_target = match normalize_convert_target(target_raw) {
             Ok(t) => t,
             Err(e) => {
+                self.form_page = 1;
                 self.sub_edit.error = Some(e);
                 return false;
             }
@@ -937,19 +952,13 @@ impl State {
         if !convert_target.is_empty()
             && self.snapshot.settings.sub_convert_url.trim().is_empty()
         {
+            self.form_page = 1;
             self.sub_edit.error = Some(
                 "Conversion URL: set a subscription conversion service URL in Settings first."
                     .into(),
             );
             return false;
         }
-        let sort = match self.sub_edit.sort.text.trim().parse::<u32>() {
-            Ok(v) => v,
-            Err(_) => {
-                self.sub_edit.error = Some("Sort order must be a non-negative integer.".into());
-                return false;
-            }
-        };
         let pre_resolve_domains = match self.sub_edit.pre_resolve_mode {
             0 => None,
             1 => Some(true),

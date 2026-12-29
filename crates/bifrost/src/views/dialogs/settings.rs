@@ -1,162 +1,350 @@
 use super::*;
+use rune::{Color, Cursor, Icon};
+
+/// Each page owns a scroll position. The category list and actions stay put.
+pub(super) fn preferences_body(
+    k: &Kit,
+    scope: &'static str,
+    pages: &[(&str, &'static Icon)],
+    selected: usize,
+    content: El,
+) -> El {
+    let mut rail = col()
+        .key(format!("{scope}-categories"))
+        .w(182.0)
+        .h_full()
+        .min_h(0.)
+        .gap(4.)
+        .pr(12.)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+    for (index, &(label, glyph)) in pages.iter().enumerate() {
+        let active = index == selected;
+        rail = rail.child(
+            row()
+                .key(format!("{scope}-page-{index}"))
+                .role("button")
+                .label(label.to_owned())
+                .a11y_selected(active)
+                .focusable(true)
+                .focus_ring(1.5, -1.5, k.c.border_focus)
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut State| s.preferences_page = index)
+                .w_full()
+                .h(35.)
+                .gap(10.)
+                .px(10.)
+                .items_center()
+                .radius(7.)
+                .fill(if active {
+                    k.c.layer_02
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(if active { k.c.layer_02 } else { k.c.hover })
+                .child(icon(glyph, 15.).color(if active {
+                    k.c.icon_accent
+                } else {
+                    k.c.icon_muted
+                }))
+                .child(
+                    text(label.to_owned())
+                        .font(theme::sans(12.5, if active { 560. } else { 460. }))
+                        .color(if active {
+                            k.c.text_base
+                        } else {
+                            k.c.text_muted
+                        })
+                        .min_w(0.)
+                        .grow(1.)
+                        .truncate(),
+                ),
+        );
+    }
+    row()
+        .w_full()
+        .grow(1.)
+        .shrink()
+        .min_h(0.)
+        .child(rail)
+        .child(el().w(1.).h_full().fill(k.c.border_weak))
+        .child(
+            col()
+                .key(format!("{scope}-panel-{selected}"))
+                .grow(1.)
+                .min_w(0.)
+                .h_full()
+                .min_h(0.)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .scroll_edge_fade(8.)
+                .child(col().w_full().pl(24.).pr(10.).pt(6.).pb(16.).child(content)),
+        )
+}
+
+/// Keep descriptive copy below the label and align switches along one edge.
+pub(super) fn toggle_row(
+    k: &Kit,
+    checked: bool,
+    label: &'static str,
+    detail: &'static str,
+    toggle: fn(&mut State),
+    key: &'static str,
+) -> El {
+    let mut caption = col()
+        .min_w(0.)
+        .grow(1.)
+        .gap(3.)
+        .cursor(Cursor::Pointer)
+        .on_press(toggle)
+        .a11y_hidden()
+        .child(
+            text(label)
+                .w_full()
+                .wrap()
+                .font(theme::sans(12.5, 500.))
+                .color(k.c.text_base),
+        );
+    if !detail.is_empty() {
+        caption = caption.child(
+            text(detail)
+                .w_full()
+                .wrap()
+                .font(theme::sans(11.5, 440.))
+                .color(k.c.text_muted),
+        );
+    }
+    row()
+        .w_full()
+        .min_h(28.)
+        .items_center()
+        .gap(12.)
+        .child(caption)
+        .child(
+            Switch::new(checked)
+                .label(label)
+                .hide_label()
+                .on_toggle(toggle)
+                .build(k)
+                .description_static(detail)
+                .key(key),
+        )
+}
+
+fn stacked(k: &Kit, first: El, second: El) -> El {
+    col()
+        .w_full()
+        .gap(20.)
+        .child(first)
+        .child(settings_section_divider(k))
+        .child(second)
+}
+
+fn settings_error(state: &State) -> Option<(usize, &str)> {
+    let e = &state.s_errors;
+    [
+        (1, &e.mixed_port),
+        (1, &e.api_port),
+        (3, &e.template),
+        (5, &e.transport),
+        (6, &e.auto_update),
+        (6, &e.sub_convert_url),
+        (7, &e.test_url),
+        (7, &e.timeout),
+        (7, &e.speed_test_url),
+        (7, &e.speed_timeout),
+        (7, &e.speed_page_size),
+        (7, &e.speed_ping_url),
+        (7, &e.udp_target),
+        (7, &e.mixed_concurrency),
+        (7, &e.real_concurrency),
+        (7, &e.tcp_concurrency),
+        (8, &e.clash_intervals),
+        (8, &e.mixin),
+        (9, &e.ip_api_url),
+    ]
+    .into_iter()
+    .find_map(|(page, error)| error.as_deref().map(|message| (page, message)))
+}
 
 pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
-    let cores = &state.snapshot.cores;
+    type Page = (&'static str, &'static Icon, fn(&State, &Kit) -> El);
+    let pages: [Page; 11] = [
+        (t("settings.appearance"), &ic::SUN, appearance),
+        (t("settings.cores"), &ic::SERVER, core),
+        (t("settings.core_mapping"), &ic::ROUTE, core_mapping),
+        (t("settings.nav_templates"), &ic::EDIT, templates),
+        (t("settings.network"), &ic::GLOBE, network),
+        (t("settings.nav_transport"), &ic::LINK, transport),
+        (
+            t("settings.subscriptions"),
+            &ic::SUBSCRIPTIONS,
+            subscriptions,
+        ),
+        (t("settings.nav_testing"), &ic::GAUGE, testing),
+        (t("settings.nav_logging"), &ic::CLOCK, logging),
+        (t("settings.nav_data"), &ic::DATABASE, data),
+        (t("settings.nav_tools"), &ic::KEYBOARD, tools),
+    ];
+    let selected = state.preferences_page.min(pages.len() - 1);
+    let categories = pages.map(|(title, icon, _)| (title, icon));
+    let body = preferences_body(
+        k,
+        "settings",
+        &categories,
+        selected,
+        pages[selected].2(state, k),
+    );
+    let mut footer = row().w_full().items_center().gap(8.);
+    let mut message = el().grow(1.).min_w(0.);
+    if let Some((page, problem)) = settings_error(state) {
+        message = message.child(error_line(k, &format!("{} · {problem}", pages[page].0)));
+    }
+    footer = footer
+        .child(message)
+        .child(cancel_button(k, "settings-cancel"))
+        .child(
+            primary_button(k, t("common.save"))
+                .key("settings-save")
+                .on_press(|s: &mut State| {
+                    if !s.submit_settings()
+                        && let Some((page, _)) = settings_error(s)
+                    {
+                        s.preferences_page = page;
+                    }
+                }),
+        );
+    Dialog::new("dlg-settings", t("settings.title"))
+        .content_key("dlg-settings")
+        .open(true)
+        .width(868.)
+        .height(640.)
+        .body_padded(true)
+        .child(body)
+        .footer(footer)
+        .on_close(|s: &mut State| s.close_dialog())
+        .build(k, layer);
+}
+
+fn appearance(state: &State, k: &Kit) -> El {
     let theme_index = match state.s_theme {
         ThemePref::System => 0usize,
         ThemePref::Light => 1,
         ThemePref::Dark => 2,
     };
-
-    // ---- Appearance ------------------------------------------------------
-    let accent_labels: Vec<&str> = ACCENT_PRESETS.iter().map(|(_, label)| *label).collect();
-    let accent_index = ACCENT_PRESETS
-        .iter()
-        .position(|(id, _)| *id == state.s_ui_accent)
-        .unwrap_or(0);
-    let language_labels: Vec<&str> = LANGUAGES.iter().map(|(_, label)| *label).collect();
-    let language_index = if state.s_ui_language_idx == 1 { 1 } else { 0 };
-    let appearance = section(
+    let choice = |label: &'static str, control: El| {
+        row()
+            .w_full()
+            .gap(14.)
+            .min_h(38.)
+            .items_center()
+            .child(
+                text(label)
+                    .font(theme::sans(12.5, 500.))
+                    .color(k.c.text_base)
+                    .grow(1.)
+                    .min_w(0.)
+                    .wrap(),
+            )
+            .child(control)
+    };
+    let width = 392.;
+    let mut accents = row().key("set-ui-accent").w(width).gap(10.).items_center();
+    let mut current = "";
+    for &(id, label) in ACCENT_PRESETS {
+        let selected = id == state.s_ui_accent;
+        if selected {
+            current = label;
+        }
+        let color = theme::kit_for(k.dark, id).c.bg_accent;
+        accents = accents.child(
+            el().key(format!("set-accent-{id}"))
+                .role("button")
+                .label(label)
+                .help(label)
+                .focusable(true)
+                .a11y_selected(selected)
+                .focus_ring(1.5, 1., k.c.border_focus)
+                .size(32., 32.)
+                .radius(16.)
+                .center()
+                .cursor(Cursor::Pointer)
+                .hover_fill(k.c.hover)
+                .border(1.5, if selected { color } else { Color::TRANSPARENT })
+                .child(widgets::dot(color, 22.))
+                .on_press(move |s: &mut State| s.s_ui_accent = id.to_owned()),
+        );
+    }
+    accents = accents.child(
+        text(current)
+            .font(theme::sans(12., 500.))
+            .color(k.c.text_muted),
+    );
+    let language_labels: Vec<_> = LANGUAGES.iter().map(|(_, label)| *label).collect();
+    section(
         k,
         t("settings.appearance"),
         vec![
-            row()
-                .w_full()
-                .gap(12.0)
-                .items_center()
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(1.0)
-                        .child(
-                            text(t("settings.theme").to_owned())
-                                .font(theme::sans(12.5, 500.0))
-                                .color(k.c.text_base),
-                        )
-                        .child(
-                            text(t("settings.theme_hint").to_owned())
-                                .font(theme::sans(11.5, 440.0))
-                                .color(k.c.text_muted),
-                        ),
+            choice(
+                t("settings.theme"),
+                SegmentedControl::new(&["System", "Light", "Dark"], Some(theme_index))
+                    .key("set-theme")
+                    .width(Some(width))
+                    .on_pick(|s: &mut State, i: usize, _: &mut Tx| {
+                        s.s_theme = match i {
+                            0 => ThemePref::System,
+                            1 => ThemePref::Light,
+                            _ => ThemePref::Dark,
+                        }
+                    })
+                    .build(k),
+            ),
+            choice(t("settings.accent"), accents),
+            settings_section_divider(k),
+            choice(
+                t("settings.font_family"),
+                SegmentedControl::new(FONT_FAMILIES, Some(state.s_ui_font_idx.min(2)))
+                    .key("set-ui-font")
+                    .width(Some(width))
+                    .on_pick(|s: &mut State, i: usize, _: &mut Tx| s.s_ui_font_idx = i.min(2))
+                    .build(k),
+            ),
+            choice(
+                t("settings.font_size"),
+                SegmentedControl::new(
+                    &["90%", "100%", "110%", "125%"],
+                    Some(state.s_ui_scale_idx.min(3)),
                 )
-                .child(
-                    SegmentedControl::new(&["System", "Light", "Dark"], Some(theme_index))
-                        .key("set-theme")
-                        .width(Some(232.0))
-                        .on_pick(|s: &mut State, i: usize, _tx: &mut Tx| {
-                            s.s_theme = match i {
-                                0 => ThemePref::System,
-                                1 => ThemePref::Light,
-                                _ => ThemePref::Dark,
-                            };
-                        })
-                        .build(k),
-                ),
-            col()
-                .w_full()
-                .gap(5.0)
-                .items_start()
-                .child(
-                    text(t("settings.accent").to_owned())
-                        .font(theme::sans(12.5, 500.0))
-                        .color(k.c.text_base),
-                )
-                .child(
-                    text(t("settings.accent_hint").to_owned())
-                        .font(theme::sans(11.5, 440.0))
-                        .color(k.c.text_muted)
-                        .wrap(),
-                )
-                .child(
-                    SegmentedControl::new(&accent_labels, Some(accent_index))
-                        .key("set-ui-accent")
-                        .width(Some(520.0))
-                        .on_pick(|s: &mut State, i: usize, _tx: &mut Tx| {
-                            if let Some((id, _)) = ACCENT_PRESETS.get(i) {
-                                s.s_ui_accent = (*id).to_string();
-                            }
-                        })
-                        .build(k),
-                ),
-            col()
-                .w_full()
-                .gap(5.0)
-                .items_start()
-                .child(
-                    text(t("settings.font_family").to_owned())
-                        .font(theme::sans(12.5, 500.0))
-                        .color(k.c.text_base),
-                )
-                .child(
-                    SegmentedControl::new(FONT_FAMILIES, Some(state.s_ui_font_idx.min(2)))
-                        .key("set-ui-font")
-                        .width(Some(420.0))
-                        .on_pick(|s: &mut State, i: usize, _tx: &mut Tx| {
-                            s.s_ui_font_idx = i.min(2);
-                        })
-                        .build(k),
-                ),
-            row()
-                .w_full()
-                .gap(12.0)
-                .items_center()
-                .child(
-                    text(t("settings.font_size").to_owned())
-                        .font(theme::sans(12.5, 500.0))
-                        .color(k.c.text_base)
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(
-                    SegmentedControl::new(&["90%", "100%", "110%", "125%"], Some(state.s_ui_scale_idx.min(3)))
-                        .key("set-ui-scale")
-                        .width(Some(300.0))
-                        .on_pick(|s: &mut State, i: usize, _tx: &mut Tx| {
-                            s.s_ui_scale_idx = i.min(3);
-                        })
-                        .build(k),
-                ),
-            row()
-                .w_full()
-                .gap(12.0)
-                .items_center()
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(1.0)
-                        .child(
-                            text(t("settings.language").to_owned())
-                                .font(theme::sans(12.5, 500.0))
-                                .color(k.c.text_base),
-                        )
-                        .child(
-                            text(t("settings.language_hint").to_owned())
-                                .font(theme::sans(11.5, 440.0))
-                                .color(k.c.text_muted)
-                                .wrap(),
-                        ),
-                )
-                .child(
-                    SegmentedControl::new(&language_labels, Some(language_index))
-                        .key("set-ui-language")
-                        .width(Some(220.0))
-                        .on_pick(|s: &mut State, i: usize, _tx: &mut Tx| {
-                            s.s_ui_language_idx = i.min(1);
-                        })
-                        .build(k),
-                ),
-            Switch::new(state.s_ui_double_click)
-                .label(t("settings.double_click"))
-                .description(t("settings.double_click_hint"))
-                .on_toggle(|s: &mut State| s.s_ui_double_click = !s.s_ui_double_click)
-                .build(k)
-                .key("set-ui-double-click"),
+                .key("set-ui-scale")
+                .width(Some(width))
+                .on_pick(|s: &mut State, i: usize, _: &mut Tx| s.s_ui_scale_idx = i.min(3))
+                .build(k),
+            ),
+            choice(
+                t("settings.language"),
+                SegmentedControl::new(&language_labels, Some(state.s_ui_language_idx.min(1)))
+                    .key("set-ui-language")
+                    .width(Some(width))
+                    .on_pick(|s: &mut State, i: usize, _: &mut Tx| s.s_ui_language_idx = i.min(1))
+                    .build(k),
+            ),
+            settings_section_divider(k),
+            toggle_row(
+                k,
+                state.s_ui_double_click,
+                t("settings.double_click"),
+                t("settings.double_click_hint"),
+                |s| s.s_ui_double_click = !s.s_ui_double_click,
+                "set-ui-double-click",
+            ),
         ],
-    );
+    )
+}
 
-    // ---- Cores -----------------------------------------------------------
+fn core(state: &State, k: &Kit) -> El {
+    let cores = &state.snapshot.cores;
     let mixed_port_text = match state.s_mixed_port.text.trim() {
         "" => "—".to_owned(),
         v => format!("127.0.0.1:{v}"),
@@ -166,7 +354,7 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
         v => format!("API {v}"),
     };
     let mixed_hint = format!("{mixed_port_text} · {api_port_text}");
-    let core = section(
+    section(
         k,
         t("settings.cores"),
         vec![
@@ -253,9 +441,10 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                         ),
                 ),
         ],
-    );
+    )
+}
 
-    // ---- Core mapping ----------------------------------------------------
+fn core_mapping(state: &State, k: &Kit) -> El {
     const CORE_MAP_TAGS: &[(&str, &str)] = &[
         ("vmess", "VMess"),
         ("vless", "VLESS"),
@@ -272,7 +461,7 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
         ("custom", "Custom"),
     ];
     let mut mapping_children = vec![
-        text("Choose which bundled core runs each protocol. Auto uses sing-box when possible, otherwise Xray.")
+        text("Auto prefers sing-box when supported and falls back to Xray.")
             .font(theme::sans(11.5, 440.0))
             .color(k.c.text_muted)
             .w_full()
@@ -305,7 +494,7 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                 .child(
                     SegmentedControl::new(&["Auto", "sing-box", "Xray"], Some(idx))
                         .key(format!("set-core-{tag}"))
-                        .width(Some(216.0))
+                        .width(Some(320.0))
                         .on_pick(move |s: &mut State, i: usize, _tx: &mut Tx| {
                             let choice = match i {
                                 1 => CoreChoice::SingBox,
@@ -322,22 +511,19 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                 ),
         );
     }
-    let core_mapping = section(k, t("settings.core_mapping"), mapping_children);
+    section(k, t("settings.core_mapping"), mapping_children)
+}
 
-    // ---- Config templates ------------------------------------------------
+fn templates(state: &State, k: &Kit) -> El {
     let template_error = state.s_errors.template.clone();
-    let templates = section(
+    section(
         k,
         t("settings.templates"),
         vec![
             form_field_wide(
                 k,
                 "sing-box template JSON",
-                if template_error.is_some() {
-                    template_error.clone()
-                } else {
-                    None
-                },
+                template_error.clone().filter(|e| !e.starts_with("Xray")),
                 TextArea::new(&state.s_sing_box_template)
                     .rows(3)
                     .auto_grow(2, 6)
@@ -354,7 +540,7 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
             form_field_wide(
                 k,
                 "Xray template JSON",
-                None,
+                template_error.filter(|e| e.starts_with("Xray")),
                 TextArea::new(&state.s_xray_template)
                     .rows(3)
                     .auto_grow(2, 6)
@@ -374,11 +560,12 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                 .w_full()
                 .wrap(),
         ],
-    );
+    )
+}
 
-    // ---- Testing ---------------------------------------------------------
+fn testing(state: &State, k: &Kit) -> El {
     let preset_idx = state.test_preset_index();
-    let testing = section(
+    section(
         k,
         t("settings.testing"),
         vec![
@@ -397,7 +584,7 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                                 .color(k.c.text_base),
                         )
                         .child(
-                            text("Fills timeout, page size and worker concurrency values below.")
+                            text("Sets timeouts, file size and concurrency.")
                                 .font(theme::sans(11.0, 440.0))
                                 .color(k.c.text_muted)
                                 .wrap(),
@@ -406,7 +593,7 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                 .child(
                     SegmentedControl::new(&["Fast", "Balanced", "Thorough"], Some(preset_idx))
                         .key("set-test-preset")
-                        .width(Some(230.0))
+                        .width(Some(352.0))
                         .on_pick(|s: &mut State, i: usize, _tx: &mut Tx| s.apply_test_preset(i))
                         .build(k),
                 ),
@@ -453,42 +640,42 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                 .w_full()
                 .gap(12.0)
                 .items_start()
-                .child(form_field(
+                .child(el().grow(1.).min_w(0.).child(form_field_wide(
                     k,
                     "Timeout (ms)",
                     state.s_errors.timeout.clone(),
                     TextInput::new(&state.s_timeout)
-                        .width(Some(118.0))
+                        .width(None)
                         .label("Test timeout in milliseconds")
                         .invalid(state.s_errors.timeout.is_some())
                         .on_edit(|s: &mut State| &mut s.s_timeout)
                         .build(k)
                         .key("set-timeout"),
-                ))
-                .child(form_field(
+                )))
+                .child(el().grow(1.).min_w(0.).child(form_field_wide(
                     k,
                     "Speed timeout (ms)",
                     state.s_errors.speed_timeout.clone(),
                     TextInput::new(&state.s_speed_timeout)
-                        .width(Some(118.0))
+                        .width(None)
                         .label("Speed test timeout in milliseconds")
                         .invalid(state.s_errors.speed_timeout.is_some())
                         .on_edit(|s: &mut State| &mut s.s_speed_timeout)
                         .build(k)
                         .key("set-speed-timeout"),
-                ))
-                .child(form_field(
+                )))
+                .child(el().grow(1.).min_w(0.).child(form_field_wide(
                     k,
                     "Page size (KB)",
                     state.s_errors.speed_page_size.clone(),
                     TextInput::new(&state.s_speed_page_size)
-                        .width(Some(118.0))
+                        .width(None)
                         .label("Speed test page size in kilobytes")
                         .invalid(state.s_errors.speed_page_size.is_some())
                         .on_edit(|s: &mut State| &mut s.s_speed_page_size)
                         .build(k)
                         .key("set-speed-page-size"),
-                )),
+                ))),
             form_field_wide(
                 k,
                 "UDP test target",
@@ -506,51 +693,52 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                 .w_full()
                 .gap(12.0)
                 .items_start()
-                .child(form_field(
+                .child(el().grow(1.).min_w(0.).child(form_field_wide(
                     k,
                     "Mixed concurrency",
                     state.s_errors.mixed_concurrency.clone(),
                     TextInput::new(&state.s_mixed_concurrency)
-                        .width(Some(118.0))
+                        .width(None)
                         .label("Mixed multi-test concurrency")
                         .invalid(state.s_errors.mixed_concurrency.is_some())
                         .on_edit(|s: &mut State| &mut s.s_mixed_concurrency)
                         .build(k)
                         .key("set-mixed-concurrency"),
-                ))
-                .child(form_field(
+                )))
+                .child(el().grow(1.).min_w(0.).child(form_field_wide(
                     k,
                     "Real concurrency",
                     state.s_errors.real_concurrency.clone(),
                     TextInput::new(&state.s_real_concurrency)
-                        .width(Some(118.0))
+                        .width(None)
                         .label("Real-delay test concurrency")
                         .invalid(state.s_errors.real_concurrency.is_some())
                         .on_edit(|s: &mut State| &mut s.s_real_concurrency)
                         .build(k)
                         .key("set-real-concurrency"),
-                ))
-                .child(form_field(
+                )))
+                .child(el().grow(1.).min_w(0.).child(form_field_wide(
                     k,
                     "TCP concurrency",
                     state.s_errors.tcp_concurrency.clone(),
                     TextInput::new(&state.s_tcp_concurrency)
-                        .width(Some(118.0))
+                        .width(None)
                         .label("TCP test concurrency")
                         .invalid(state.s_errors.tcp_concurrency.is_some())
                         .on_edit(|s: &mut State| &mut s.s_tcp_concurrency)
                         .build(k)
                         .key("set-tcp-concurrency"),
-                )),
+                ))),
             text("Real-delay tests use the Fast real ping URL when set (otherwise Test URL); speed and UDP tests spawn isolated transient cores per profile so the live connection is never disturbed. Timeouts accept 500–60000 ms, page size 1–65536 KB, concurrency 1–128 workers.")
                 .font(theme::sans(11.5, 440.0))
                 .color(k.c.text_muted)
                 .w_full()
                 .wrap(),
         ],
-    );
+    )
+}
 
-    // ---- Auto test workflow ---------------------------------------------
+fn subscriptions(state: &State, k: &Kit) -> El {
     let mut group_checks: Vec<El> = Vec::new();
     let remote_groups: Vec<(String, String)> = state
         .snapshot
@@ -593,15 +781,17 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
         k,
         t("settings.workflow"),
         vec![
-            Switch::new(state.s_sub_update_use_proxy)
-                .label("Update subscriptions via local proxy")
-                .description("Fetch subscription updates through the running local mixed proxy; fails cleanly when disconnected.")
-                .on_toggle(|s: &mut State| {
-                    s.s_sub_update_use_proxy = !s.s_sub_update_use_proxy
-                })
-                .build(k)
-                .key("set-update-use-proxy"),
-            col().w_full().gap(5.0)
+            toggle_row(
+                k,
+                state.s_sub_update_use_proxy,
+                "Update subscriptions via local proxy",
+                "Fetch subscription updates through the running local mixed proxy; fails cleanly when disconnected.",
+                |s| s.s_sub_update_use_proxy = !s.s_sub_update_use_proxy,
+                "set-update-use-proxy",
+            ),
+            col()
+                .w_full()
+                .gap(5.0)
                 .child(
                     text("Selected groups (empty = all enabled)")
                         .font(theme::sans(12.0, 520.0))
@@ -614,37 +804,39 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                         .w_full()
                         .wrap(),
                 )
-                .child(
-                    col().w_full().gap(4.0).children(group_checks),
-                ),
-            Switch::new(state.s_auto_test_after_update)
-                .label("Auto-test after subscription update")
-                .description("Run a TCP latency test on new connections right after a subscription refreshes.")
-                .on_toggle(|s: &mut State| {
-                    s.s_auto_test_after_update = !s.s_auto_test_after_update
-                })
-                .build(k)
-                .key("set-auto-test-update"),
-            Switch::new(state.s_auto_remove_invalid)
-                .label("Auto-remove invalid connections")
-                .description("After any latency, speed or UDP test batch, delete connections whose result failed.")
-                .on_toggle(|s: &mut State| s.s_auto_remove_invalid = !s.s_auto_remove_invalid)
-                .build(k)
-                .key("set-auto-remove-invalid"),
-            Switch::new(state.s_auto_sort_after_test)
-                .label("Auto-sort after test")
-                .description("Sort each group by latency result (fastest first) when a test batch finishes.")
-                .on_toggle(|s: &mut State| s.s_auto_sort_after_test = !s.s_auto_sort_after_test)
-                .build(k)
-                .key("set-auto-sort-after-test"),
-            Switch::new(state.s_remove_invalid_from_results)
-                .label("Remove invalid from results")
-                .description("Clear failed entries from latency/speed/UDP result columns after a test batch.")
-                .on_toggle(|s: &mut State| {
-                    s.s_remove_invalid_from_results = !s.s_remove_invalid_from_results
-                })
-                .build(k)
-                .key("set-remove-invalid-results"),
+                .child(col().w_full().gap(4.0).children(group_checks)),
+            toggle_row(
+                k,
+                state.s_auto_test_after_update,
+                "Auto-test after subscription update",
+                "Run a TCP latency test on new connections right after a subscription refreshes.",
+                |s| s.s_auto_test_after_update = !s.s_auto_test_after_update,
+                "set-auto-test-update",
+            ),
+            toggle_row(
+                k,
+                state.s_auto_remove_invalid,
+                "Auto-remove invalid connections",
+                "After any latency, speed or UDP test batch, delete connections whose result failed.",
+                |s| s.s_auto_remove_invalid = !s.s_auto_remove_invalid,
+                "set-auto-remove-invalid",
+            ),
+            toggle_row(
+                k,
+                state.s_auto_sort_after_test,
+                "Auto-sort after test",
+                "Sort each group by latency result (fastest first) when a test batch finishes.",
+                |s| s.s_auto_sort_after_test = !s.s_auto_sort_after_test,
+                "set-auto-sort-after-test",
+            ),
+            toggle_row(
+                k,
+                state.s_remove_invalid_from_results,
+                "Remove invalid from results",
+                "Clear failed entries from latency/speed/UDP result columns after a test batch.",
+                |s| s.s_remove_invalid_from_results = !s.s_remove_invalid_from_results,
+                "set-remove-invalid-results",
+            ),
         ],
     );
 
@@ -693,7 +885,7 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                     .build(k)
                     .key("set-sub-convert-url"),
             ),
-            text("Sent when fetching subscriptions (unless overridden per group). Auto-update runs while Bifrost is open; 0 turns it off (0–168 hours). The conversion URL supports the {0} placeholder; per-group convert targets append target=.")
+            text("Use 0 to disable automatic updates or choose 1–168 hours. Use {0} for the subscription URL.")
                 .font(theme::sans(11.5, 440.0))
                 .color(k.c.text_muted)
                 .w_full()
@@ -701,7 +893,10 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
         ],
     );
 
-    // ---- Network ---------------------------------------------------------
+    stacked(k, subscriptions, workflow)
+}
+
+fn network(state: &State, k: &Kit) -> El {
     let routing_count = state.snapshot.settings.routing.rules.len();
     let routing_summary = format!(
         "Routing rules · {} rule{} · final {}",
@@ -728,7 +923,7 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                                 .color(k.c.text_base),
                         )
                         .child(
-                            text("Rules, final outbound, domain strategies, geo sources and extra inbound ports open in a dedicated window.")
+                            text("Choose which traffic uses the proxy.")
                                 .font(theme::sans(11.5, 440.0))
                                 .color(k.c.text_muted)
                                 .w_full()
@@ -762,7 +957,7 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                             .color(k.c.text_base),
                         )
                         .child(
-                            text("Hosts, Direct/Remote/Bootstrap DNS, FakeIP, query controls, raw Xray/sing-box JSON and shared DNS rules open in a dedicated window.")
+                            text("Configure resolvers, hosts and FakeIP.")
                                 .font(theme::sans(11.5, 440.0))
                                 .color(k.c.text_muted)
                                 .w_full()
@@ -777,18 +972,22 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                         .build(k)
                         .key("set-open-dns"),
                 ),
-            Switch::new(state.s_bypass_lan)
-                .label("Bypass LAN and loopback")
-                .description("Send private addresses (192.168.x.x, 10.x.x.x, localhost) directly instead of through the proxy.")
-                .on_toggle(|s: &mut State| s.s_bypass_lan = !s.s_bypass_lan)
-                .build(k)
-                .key("set-bypass-lan"),
-            Switch::new(state.s_system_proxy)
-                .label("Set system proxy")
-                .description("Point the desktop's proxy at Bifrost while connected. Detailed modes, PAC, exceptions and TUN/tray settings live in the integration window.")
-                .on_toggle(|s: &mut State| s.s_system_proxy = !s.s_system_proxy)
-                .build(k)
-                .key("set-system-proxy"),
+            toggle_row(
+                k,
+                state.s_bypass_lan,
+                "Bypass LAN and loopback",
+                "Connect directly to local addresses.",
+                |s| s.s_bypass_lan = !s.s_bypass_lan,
+                "set-bypass-lan",
+            ),
+            toggle_row(
+                k,
+                state.s_system_proxy,
+                "Set system proxy",
+                "Use Bifrost for desktop applications while connected.",
+                |s| s.s_system_proxy = !s.s_system_proxy,
+                "set-system-proxy",
+            ),
             row()
                 .w_full()
                 .gap(10.0)
@@ -808,7 +1007,7 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                             .color(k.c.text_base),
                         )
                         .child(
-                            text("TUN stack/MTU/routes/DNS, proxy modes, PAC and exceptions, backends, autostart, tray and elevated restart open in a dedicated window.")
+                            text("Manage the virtual interface and desktop integration.")
                                 .font(theme::sans(11.5, 440.0))
                                 .color(k.c.text_muted)
                                 .w_full()
@@ -828,95 +1027,75 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
 
     // ---- Sniffing & resolution ------------------------------------------
     let tuning = &state.s_tuning;
-    let mut sniff_children: Vec<El> = Vec::new();
-    if let Some(msg) = &state.s_errors.transport {
-        sniff_children.push(error_line(k, msg));
-    }
-    sniff_children.push(
+    let sniff_children = vec![
         row()
             .w_full()
             .gap(12.0)
             .items_start()
-            .child(
-                el().grow(1.0).min_w(0.0).child(
-                    Switch::new(tuning.sniffing_enabled)
-                        .label("Sniff traffic")
-                        .description("Identify HTTP/TLS/QUIC traffic for domain rules.")
-                        .on_toggle(|s: &mut State| {
-                            s.s_tuning.sniffing_enabled = !s.s_tuning.sniffing_enabled
-                        })
-                        .build(k)
-                        .key("set-sniff-enabled"),
-                ),
-            )
-            .child(
-                el().grow(1.0).min_w(0.0).child(
-                    Switch::new(tuning.sniffing_route_only)
-                        .label("Route only")
-                        .description("Use sniffed domains for routing only (Xray).")
-                        .on_toggle(|s: &mut State| {
-                            s.s_tuning.sniffing_route_only = !s.s_tuning.sniffing_route_only
-                        })
-                        .build(k)
-                        .key("set-sniff-route-only"),
-                ),
-            ),
-    );
-    sniff_children.push(form_field_wide(
-        k,
-        "Destination override types",
-        None,
-        TextInput::new(&tuning.sniffing_dest_override)
-            .width(None)
-            .placeholder("http,tls,quic,fakedns")
-            .label("Sniffing destination override types")
-            .on_edit(|s: &mut State| &mut s.s_tuning.sniffing_dest_override)
-            .build(k)
-            .key("set-sniff-dest"),
-    ));
-    sniff_children.push(
+            .child(el().grow(1.0).min_w(0.0).child(toggle_row(
+                k,
+                tuning.sniffing_enabled,
+                "Sniff traffic",
+                "Identify HTTP/TLS/QUIC traffic for domain rules.",
+                |s| s.s_tuning.sniffing_enabled = !s.s_tuning.sniffing_enabled,
+                "set-sniff-enabled",
+            )))
+            .child(el().grow(1.0).min_w(0.0).child(toggle_row(
+                k,
+                tuning.sniffing_route_only,
+                "Route only",
+                "Use sniffed domains for routing only (Xray).",
+                |s| s.s_tuning.sniffing_route_only = !s.s_tuning.sniffing_route_only,
+                "set-sniff-route-only",
+            ))),
+        form_field_wide(
+            k,
+            "Destination override types",
+            None,
+            TextInput::new(&tuning.sniffing_dest_override)
+                .width(None)
+                .placeholder("http,tls,quic,fakedns")
+                .label("Sniffing destination override types")
+                .on_edit(|s: &mut State| &mut s.s_tuning.sniffing_dest_override)
+                .build(k)
+                .key("set-sniff-dest"),
+        ),
         row()
             .w_full()
             .gap(12.0)
             .items_start()
-            .child(
-                el().grow(1.0).min_w(0.0).child(
-                    Switch::new(tuning.ipv6_enabled)
-                        .label("Enable IPv6")
-                        .description("Allow IPv6 lookups and destinations; off prefers IPv4.")
-                        .on_toggle(|s: &mut State| {
-                            s.s_tuning.ipv6_enabled = !s.s_tuning.ipv6_enabled
-                        })
-                        .build(k)
-                        .key("set-ipv6-enabled"),
-                ),
-            )
-            .child(
-                el().grow(1.0).min_w(0.0).child(
-                    Switch::new(tuning.cache_file_enabled)
-                        .label("sing-box cache file")
-                        .description("Persist sing-box rule-set and selection cache.")
-                        .on_toggle(|s: &mut State| {
-                            s.s_tuning.cache_file_enabled = !s.s_tuning.cache_file_enabled
-                        })
-                        .build(k)
-                        .key("set-cache-file"),
-                ),
-            ),
-    );
-    sniff_children.push(
-        Switch::new(tuning.pre_resolve_domains)
-            .label("Pre-resolve server domains")
-            .description("Resolve imported server domains to IPs, keeping the domain for SNI and Host.")
-            .on_toggle(|s: &mut State| {
-                s.s_tuning.pre_resolve_domains = !s.s_tuning.pre_resolve_domains
-            })
-            .build(k)
-            .key("set-pre-resolve"),
-    );
+            .child(el().grow(1.0).min_w(0.0).child(toggle_row(
+                k,
+                tuning.ipv6_enabled,
+                "Enable IPv6",
+                "Allow IPv6 lookups and destinations; off prefers IPv4.",
+                |s| s.s_tuning.ipv6_enabled = !s.s_tuning.ipv6_enabled,
+                "set-ipv6-enabled",
+            )))
+            .child(el().grow(1.0).min_w(0.0).child(toggle_row(
+                k,
+                tuning.cache_file_enabled,
+                "sing-box cache file",
+                "Persist sing-box rule-set and selection cache.",
+                |s| s.s_tuning.cache_file_enabled = !s.s_tuning.cache_file_enabled,
+                "set-cache-file",
+            ))),
+        toggle_row(
+            k,
+            tuning.pre_resolve_domains,
+            "Pre-resolve server domains",
+            "Resolve imported server domains to IPs, keeping the domain for SNI and Host.",
+            |s| s.s_tuning.pre_resolve_domains = !s.s_tuning.pre_resolve_domains,
+            "set-pre-resolve",
+        ),
+    ];
     let sniffing_section = section(k, "Sniffing & resolution", sniff_children);
 
-    // ---- Mux & fragmentation --------------------------------------------
+    stacked(k, network, sniffing_section)
+}
+
+fn transport(state: &State, k: &Kit) -> El {
+    let tuning = &state.s_tuning;
     let udp443_index = match state.s_tuning.mux_xray_udp443.as_str() {
         "skip" => 1usize,
         "allow" => 2,
@@ -927,48 +1106,51 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
         "yamux" => 2,
         _ => 0,
     };
-    let mux_fragment = section(
+    // Keep disabled features quiet, but always expose invalid fields after Save.
+    let show_errors = state.s_errors.transport.is_some();
+    let mut features = vec![toggle_row(
         k,
-        "Mux & TLS fragmentation",
-        vec![
-            tuning_subhead(k, "MUX"),
-            Switch::new(tuning.mux_enabled)
-                .label("Enable multiplexing")
-                .description("Xray: VLESS/VMess; sing-box: VMess/VLESS/Trojan/Shadowsocks.")
-                .on_toggle(|s: &mut State| {
-                    s.s_tuning.mux_enabled = !s.s_tuning.mux_enabled
-                })
-                .build(k)
-                .key("set-mux-enabled"),
+        tuning.mux_enabled,
+        "Enable multiplexing",
+        "Share a connection across multiple streams.",
+        |s| s.s_tuning.mux_enabled = !s.s_tuning.mux_enabled,
+        "set-mux-enabled",
+    )];
+    if tuning.mux_enabled || show_errors {
+        features.extend([
             row()
                 .w_full()
                 .gap(10.0)
                 .items_start()
-                .child(el().grow(1.0).min_w(0.0).child(form_field(
-                    k,
-                    "Xray concurrency",
-                    None,
-                    TextInput::new(&tuning.mux_xray_concurrency)
-                        .width(None)
-                        .label("Xray mux concurrency")
-                        .on_edit(|s: &mut State| &mut s.s_tuning.mux_xray_concurrency)
-                        .build(k)
-                        .key("set-mux-xray-concurrency"),
-                )))
-                .child(el().grow(1.0).min_w(0.0).child(form_field(
-                    k,
-                    "Xray XUDP concurrency",
-                    None,
-                    TextInput::new(&tuning.mux_xray_xudp_concurrency)
-                        .width(None)
-                        .label("Xray XUDP concurrency")
-                        .on_edit(|s: &mut State| &mut s.s_tuning.mux_xray_xudp_concurrency)
-                        .build(k)
-                        .key("set-mux-xray-xudp"),
-                )))
+                .child(
+                    el().grow(1.0).min_w(0.0).child(form_field_wide(
+                        k,
+                        "Xray concurrency",
+                        None,
+                        TextInput::new(&tuning.mux_xray_concurrency)
+                            .width(None)
+                            .label("Xray mux concurrency")
+                            .on_edit(|s: &mut State| &mut s.s_tuning.mux_xray_concurrency)
+                            .build(k)
+                            .key("set-mux-xray-concurrency"),
+                    )),
+                )
+                .child(
+                    el().grow(1.0).min_w(0.0).child(form_field_wide(
+                        k,
+                        "XUDP concurrency",
+                        None,
+                        TextInput::new(&tuning.mux_xray_xudp_concurrency)
+                            .width(None)
+                            .label("Xray XUDP concurrency")
+                            .on_edit(|s: &mut State| &mut s.s_tuning.mux_xray_xudp_concurrency)
+                            .build(k)
+                            .key("set-mux-xray-xudp"),
+                    )),
+                )
                 .child(
                     col()
-                        .grow(1.0)
+                        .w(248.0)
                         .min_w(0.0)
                         .gap(5.0)
                         .child(
@@ -979,7 +1161,7 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                         .child(
                             SegmentedControl::new(&["Reject", "Skip", "Allow"], Some(udp443_index))
                                 .key("set-mux-udp443")
-                                .width(Some(168.0))
+                                .width(Some(248.0))
                                 .on_pick(|s: &mut State, i: usize, _tx: &mut Tx| {
                                     s.s_tuning.mux_xray_udp443 = match i {
                                         1 => "skip".to_string(),
@@ -996,7 +1178,7 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                 .items_start()
                 .child(
                     col()
-                        .grow(1.0)
+                        .w(248.0)
                         .min_w(0.0)
                         .gap(5.0)
                         .child(
@@ -1005,67 +1187,68 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                                 .color(k.c.text_base),
                         )
                         .child(
-                            SegmentedControl::new(&["smux", "h2mux", "yamux"], Some(sbox_proto_index))
-                                .key("set-mux-sbox-protocol")
-                                .width(Some(196.0))
-                                .on_pick(|s: &mut State, i: usize, _tx: &mut Tx| {
-                                    s.s_tuning.mux_sbox_protocol = match i {
-                                        1 => "h2mux".to_string(),
-                                        2 => "yamux".to_string(),
-                                        _ => "smux".to_string(),
-                                    };
-                                })
-                                .build(k),
+                            SegmentedControl::new(
+                                &["smux", "h2mux", "yamux"],
+                                Some(sbox_proto_index),
+                            )
+                            .key("set-mux-sbox-protocol")
+                            .width(Some(248.0))
+                            .on_pick(|s: &mut State, i: usize, _tx: &mut Tx| {
+                                s.s_tuning.mux_sbox_protocol = match i {
+                                    1 => "h2mux".to_string(),
+                                    2 => "yamux".to_string(),
+                                    _ => "smux".to_string(),
+                                };
+                            })
+                            .build(k),
                         ),
                 )
-                .child(el().grow(1.0).min_w(0.0).child(form_field(
-                    k,
-                    "Max connections",
-                    None,
-                    TextInput::new(&tuning.mux_sbox_max_connections)
-                        .width(None)
-                        .label("sing-box max connections")
-                        .on_edit(|s: &mut State| &mut s.s_tuning.mux_sbox_max_connections)
-                        .build(k)
-                        .key("set-mux-sbox-max-connections"),
-                )))
                 .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .pt(22.0)
-                        .child(
-                            Switch::new(tuning.mux_sbox_padding)
-                                .label("Padding")
-                                .on_toggle(|s: &mut State| {
-                                    s.s_tuning.mux_sbox_padding = !s.s_tuning.mux_sbox_padding
-                                })
-                                .build(k)
-                                .key("set-mux-sbox-padding"),
-                        ),
-                ),
-            tuning_subhead(k, "TLS FRAGMENTATION"),
-            Switch::new(tuning.fragment_enabled)
-                .label("Enable TLS fragmentation")
-                .description("Xray finalmask fragment; sing-box TLS fragment (boolean).")
-                .on_toggle(|s: &mut State| {
-                    s.s_tuning.fragment_enabled = !s.s_tuning.fragment_enabled
-                })
-                .build(k)
-                .key("set-fragment-enabled"),
-            Switch::new(tuning.fragment_final_split)
-                .label("Final-fragment split")
-                .description("Also fragment the final leg (Xray extra freedom outbound; sing-box route-options).")
-                .on_toggle(|s: &mut State| {
+                    el().grow(1.0).min_w(0.0).child(form_field_wide(
+                        k,
+                        "Max connections",
+                        None,
+                        TextInput::new(&tuning.mux_sbox_max_connections)
+                            .width(None)
+                            .label("sing-box max connections")
+                            .on_edit(|s: &mut State| &mut s.s_tuning.mux_sbox_max_connections)
+                            .build(k)
+                            .key("set-mux-sbox-max-connections"),
+                    )),
+                )
+                .child(col().grow(1.0).min_w(0.0).pt(22.0).child(toggle_row(
+                    k,
+                    tuning.mux_sbox_padding,
+                    "Padding",
+                    "",
+                    |s| s.s_tuning.mux_sbox_padding = !s.s_tuning.mux_sbox_padding,
+                    "set-mux-sbox-padding",
+                ))),
+        ]);
+    }
+    features.push(toggle_row(
+        k,
+        tuning.fragment_enabled,
+        "Enable TLS fragmentation",
+        "Split TLS handshakes into smaller packets.",
+        |s| s.s_tuning.fragment_enabled = !s.s_tuning.fragment_enabled,
+        "set-fragment-enabled",
+    ));
+    if tuning.fragment_enabled || show_errors {
+        features.extend([
+            toggle_row(
+                k, tuning.fragment_final_split, "Final-fragment split",
+                "Also fragment the final leg (Xray extra freedom outbound; sing-box route-options).",
+                |s| {
                     s.s_tuning.fragment_final_split = !s.s_tuning.fragment_final_split
-                })
-                .build(k)
-                .key("set-fragment-final-split"),
+                },
+                "set-fragment-final-split",
+            ),
             row()
                 .w_full()
                 .gap(10.0)
                 .items_start()
-                .child(el().grow(1.0).min_w(0.0).child(form_field(
+                .child(el().grow(1.0).min_w(0.0).child(form_field_wide(
                     k,
                     "Packets",
                     None,
@@ -1077,7 +1260,7 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                         .build(k)
                         .key("set-fragment-packets"),
                 )))
-                .child(el().grow(1.0).min_w(0.0).child(form_field(
+                .child(el().grow(1.0).min_w(0.0).child(form_field_wide(
                     k,
                     "Lengths",
                     None,
@@ -1089,7 +1272,7 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                         .build(k)
                         .key("set-fragment-lengths"),
                 )))
-                .child(el().grow(1.0).min_w(0.0).child(form_field(
+                .child(el().grow(1.0).min_w(0.0).child(form_field_wide(
                     k,
                     "Delays (ms)",
                     None,
@@ -1101,7 +1284,7 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                         .build(k)
                         .key("set-fragment-delays"),
                 )))
-                .child(el().grow(1.0).min_w(0.0).child(form_field(
+                .child(el().grow(1.0).min_w(0.0).child(form_field_wide(
                     k,
                     "Max split",
                     None,
@@ -1118,8 +1301,9 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                 .color(k.c.text_muted)
                 .w_full()
                 .wrap(),
-        ],
-    );
+        ]);
+    }
+    let mux_fragment = section(k, "Multiplexing and TLS", features);
 
     // ---- KCP, gRPC, dialing ---------------------------------------------
     let dialing = section(
@@ -1131,7 +1315,7 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                 .w_full()
                 .gap(10.0)
                 .items_start()
-                .child(el().grow(1.0).min_w(0.0).child(form_field(
+                .child(el().grow(1.0).min_w(0.0).child(form_field_wide(
                     k,
                     "MTU",
                     None,
@@ -1142,7 +1326,7 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                         .build(k)
                         .key("set-kcp-mtu"),
                 )))
-                .child(el().grow(1.0).min_w(0.0).child(form_field(
+                .child(el().grow(1.0).min_w(0.0).child(form_field_wide(
                     k,
                     "TTI",
                     None,
@@ -1153,7 +1337,7 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                         .build(k)
                         .key("set-kcp-tti"),
                 )))
-                .child(el().grow(1.0).min_w(0.0).child(form_field(
+                .child(el().grow(1.0).min_w(0.0).child(form_field_wide(
                     k,
                     "Uplink capacity",
                     None,
@@ -1168,7 +1352,7 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                 .w_full()
                 .gap(10.0)
                 .items_start()
-                .child(el().grow(1.0).min_w(0.0).child(form_field(
+                .child(el().grow(1.0).min_w(0.0).child(form_field_wide(
                     k,
                     "Downlink capacity",
                     None,
@@ -1179,7 +1363,7 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                         .build(k)
                         .key("set-kcp-downlink"),
                 )))
-                .child(el().grow(1.0).min_w(0.0).child(form_field(
+                .child(el().grow(1.0).min_w(0.0).child(form_field_wide(
                     k,
                     "CWND multiplier",
                     None,
@@ -1190,7 +1374,7 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                         .build(k)
                         .key("set-kcp-cwnd"),
                 )))
-                .child(el().grow(1.0).min_w(0.0).child(form_field(
+                .child(el().grow(1.0).min_w(0.0).child(form_field_wide(
                     k,
                     "Max sending window",
                     None,
@@ -1206,7 +1390,7 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                 .w_full()
                 .gap(10.0)
                 .items_start()
-                .child(el().grow(1.0).min_w(0.0).child(form_field(
+                .child(el().grow(1.0).min_w(0.0).child(form_field_wide(
                     k,
                     "Idle timeout (s)",
                     None,
@@ -1217,7 +1401,7 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                         .build(k)
                         .key("set-grpc-idle"),
                 )))
-                .child(el().grow(1.0).min_w(0.0).child(form_field(
+                .child(el().grow(1.0).min_w(0.0).child(form_field_wide(
                     k,
                     "Health check (s)",
                     None,
@@ -1228,7 +1412,7 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                         .build(k)
                         .key("set-grpc-health"),
                 )))
-                .child(el().grow(1.0).min_w(0.0).child(form_field(
+                .child(el().grow(1.0).min_w(0.0).child(form_field_wide(
                     k,
                     "Initial window size",
                     None,
@@ -1239,28 +1423,28 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                         .build(k)
                         .key("set-grpc-window"),
                 ))),
-            Switch::new(tuning.grpc_permit)
-                .label("Permit without stream")
-                .description("Allow the gRPC client to keep the connection alive without active streams.")
-                .on_toggle(|s: &mut State| {
+            toggle_row(
+                k, tuning.grpc_permit, "Permit without stream",
+                "Allow the gRPC client to keep the connection alive without active streams.",
+                |s| {
                     s.s_tuning.grpc_permit = !s.s_tuning.grpc_permit
-                })
-                .build(k)
-                .key("set-grpc-permit"),
+                },
+                "set-grpc-permit",
+            ),
             tuning_subhead(k, "HAPPY EYEBALLS"),
-            Switch::new(tuning.happy_enabled)
-                .label("Enable Happy Eyeballs")
-                .description("Xray sockopt happyEyeballs (with UseIP); sing-box hybrid network strategy.")
-                .on_toggle(|s: &mut State| {
+            toggle_row(
+                k, tuning.happy_enabled, "Enable Happy Eyeballs",
+                "Xray sockopt happyEyeballs (with UseIP); sing-box hybrid network strategy.",
+                |s| {
                     s.s_tuning.happy_enabled = !s.s_tuning.happy_enabled
-                })
-                .build(k)
-                .key("set-happy-enabled"),
+                },
+                "set-happy-enabled",
+            ),
             row()
                 .w_full()
                 .gap(10.0)
                 .items_start()
-                .child(el().grow(1.0).min_w(0.0).child(form_field(
+                .child(el().grow(1.0).min_w(0.0).child(form_field_wide(
                     k,
                     "Try delay (ms)",
                     None,
@@ -1271,7 +1455,7 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                         .build(k)
                         .key("set-happy-delay"),
                 )))
-                .child(el().grow(1.0).min_w(0.0).child(form_field(
+                .child(el().grow(1.0).min_w(0.0).child(form_field_wide(
                     k,
                     "Interleave",
                     None,
@@ -1282,7 +1466,7 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                         .build(k)
                         .key("set-happy-interleave"),
                 )))
-                .child(el().grow(1.0).min_w(0.0).child(form_field(
+                .child(el().grow(1.0).min_w(0.0).child(form_field_wide(
                     k,
                     "Max concurrent try",
                     None,
@@ -1293,20 +1477,20 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                         .build(k)
                         .key("set-happy-max-try"),
                 ))),
-            Switch::new(tuning.happy_prioritize_ipv6)
-                .label("Prioritize IPv6")
-                .description("Start with IPv6 candidates first (Xray).")
-                .on_toggle(|s: &mut State| {
+            toggle_row(
+                k, tuning.happy_prioritize_ipv6, "Prioritize IPv6",
+                "Start with IPv6 candidates first (Xray).",
+                |s| {
                     s.s_tuning.happy_prioritize_ipv6 = !s.s_tuning.happy_prioritize_ipv6
-                })
-                .build(k)
-                .key("set-happy-ipv6"),
+                },
+                "set-happy-ipv6",
+            ),
             tuning_subhead(k, "HYSTERIA2"),
             row()
                 .w_full()
                 .gap(10.0)
                 .items_start()
-                .child(el().grow(1.0).min_w(0.0).child(form_field(
+                .child(el().grow(1.0).min_w(0.0).child(form_field_wide(
                     k,
                     "Upload (Mbps)",
                     None,
@@ -1317,7 +1501,7 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                         .build(k)
                         .key("set-hy-up"),
                 )))
-                .child(el().grow(1.0).min_w(0.0).child(form_field(
+                .child(el().grow(1.0).min_w(0.0).child(form_field_wide(
                     k,
                     "Download (Mbps)",
                     None,
@@ -1328,7 +1512,7 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                         .build(k)
                         .key("set-hy-down"),
                 )))
-                .child(el().grow(1.0).min_w(0.0).child(form_field(
+                .child(el().grow(1.0).min_w(0.0).child(form_field_wide(
                     k,
                     "Hop interval (s)",
                     None,
@@ -1344,7 +1528,7 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                 .w_full()
                 .gap(10.0)
                 .items_start()
-                .child(el().grow(1.0).min_w(0.0).child(form_field(
+                .child(el().grow(1.0).min_w(0.0).child(form_field_wide(
                     k,
                     "Send through (IPv4)",
                     None,
@@ -1356,7 +1540,7 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                         .build(k)
                         .key("set-send-through"),
                 )))
-                .child(el().grow(1.0).min_w(0.0).child(form_field(
+                .child(el().grow(1.0).min_w(0.0).child(form_field_wide(
                     k,
                     "Bind interface",
                     None,
@@ -1373,7 +1557,7 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                 .w_full()
                 .gap(10.0)
                 .items_start()
-                .child(el().grow(1.0).min_w(0.0).child(form_field(
+                .child(el().grow(1.0).min_w(0.0).child(form_field_wide(
                     k,
                     "Default TLS fingerprint",
                     None,
@@ -1385,7 +1569,7 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                         .build(k)
                         .key("set-default-fingerprint"),
                 )))
-                .child(el().grow(1.0).min_w(0.0).child(form_field(
+                .child(el().grow(1.0).min_w(0.0).child(form_field_wide(
                     k,
                     "Default User-Agent",
                     None,
@@ -1405,7 +1589,10 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
         ],
     );
 
-    // ---- Data ------------------------------------------------------------
+    stacked(k, mux_fragment, dialing)
+}
+
+fn data(state: &State, k: &Kit) -> El {
     let hint_line = match &state.v2rayn_hint {
         Some(path) => format!("Database detected at {}", display_path(path)),
         None => "No v2rayN database detected. Existing data is never modified.".to_owned(),
@@ -1617,18 +1804,18 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
         k,
         t("settings.servers_stats"),
         vec![
-            Switch::new(state.s_keep_older)
-                .label("Keep older entries when deduplicating")
-                .description("On: existing entries win over newer duplicates (default). Off: newer duplicates replace older entries.")
-                .on_toggle(|s: &mut State| s.s_keep_older = !s.s_keep_older)
-                .build(k)
-                .key("set-keep-older"),
-            Switch::new(state.s_stats_enabled)
-                .label("Enable per-profile traffic statistics")
-                .description("Accumulates today and total up/down counters per server from the Clash API.")
-                .on_toggle(|s: &mut State| s.s_stats_enabled = !s.s_stats_enabled)
-                .build(k)
-                .key("set-stats-enabled"),
+            toggle_row(
+                k, state.s_keep_older, "Keep older entries when deduplicating",
+                "Turn off to prefer the newest entry.",
+                |s| s.s_keep_older = !s.s_keep_older,
+                "set-keep-older",
+            ),
+            toggle_row(
+                k, state.s_stats_enabled, "Enable per-profile traffic statistics",
+                "Track daily and total traffic per server.",
+                |s| s.s_stats_enabled = !s.s_stats_enabled,
+                "set-stats-enabled",
+            ),
             form_field_wide(
                 k,
                 "IP API URL",
@@ -1673,17 +1860,15 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
         ],
     );
 
-    // ---- Logging & live views (3.10) ------------------------------------
+    stacked(k, servers_stats, data)
+}
+
+fn logging(state: &State, k: &Kit) -> El {
     let log_level_index = state.log_level_index();
-    let log_section = section(
+    section(
         k,
         t("settings.logging"),
         vec![
-            text(t("settings.logging_desc").to_owned())
-                .font(theme::sans(11.5, 440.0))
-                .color(k.c.text_muted)
-                .w_full()
-                .wrap(),
             row()
                 .w_full()
                 .gap(12.0)
@@ -1701,27 +1886,32 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                         Some(log_level_index),
                     )
                     .key("set-log-level")
-                    .width(Some(310.0))
+                    .width(Some(384.0))
                     .on_pick(|s: &mut State, i: usize, _tx: &mut Tx| s.set_log_level_index(i))
                     .build(k),
                 ),
-            Switch::new(state.s_log_to_file)
-                .label(t("settings.log_to_file"))
-                .description(t("settings.log_to_file_desc"))
-                .on_toggle(|s: &mut State| s.s_log_to_file = !s.s_log_to_file)
-                .build(k)
-                .key("set-log-to-file"),
+            toggle_row(
+                k,
+                state.s_log_to_file,
+                t("settings.log_to_file"),
+                t("settings.log_to_file_desc"),
+                |s| s.s_log_to_file = !s.s_log_to_file,
+                "set-log-to-file",
+            ),
             row()
                 .w_full()
                 .gap(8.0)
                 .items_center()
                 .child(
-                    text(format!("Core log: {}", display_path(&state.config_dir.join("logs/core.log"))))
-                        .font(theme::mono(10.5, 450.0))
-                        .color(k.c.text_faint)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate(),
+                    text(format!(
+                        "Core log: {}",
+                        display_path(&state.config_dir.join("logs/core.log"))
+                    ))
+                    .font(theme::mono(10.5, 450.0))
+                    .color(k.c.text_faint)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
                 )
                 .child(
                     Button::new(t("settings.open_logs"))
@@ -1791,8 +1981,11 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                 .w_full()
                 .wrap(),
         ],
-    );
-    let updates_shortcuts_section = section(
+    )
+}
+
+fn tools(_state: &State, k: &Kit) -> El {
+    section(
         k,
         t("settings.updates_section"),
         vec![
@@ -1806,12 +1999,12 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                         .min_w(0.0)
                         .gap(1.0)
                         .child(
-                            text("App, core & geo updates".to_owned())
+                            text("App and proxy cores".to_owned())
                                 .font(theme::sans(12.5, 520.0))
                                 .color(k.c.text_base),
                         )
                         .child(
-                            text("Optional GitHub release checks for Bifrost, sing-box and Xray; downloads and installs always require an explicit action.")
+                            text("Manage installed versions and automatic updates.")
                                 .font(theme::sans(11.5, 440.0))
                                 .color(k.c.text_muted)
                                 .w_full()
@@ -1841,7 +2034,7 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                                 .color(k.c.text_base),
                         )
                         .child(
-                            text("In-app shortcuts (multi-test, search, connect toggle, logs, live views) and optional OS-global shortcuts.")
+                            text("Set in-app and system-wide key bindings.")
                                 .font(theme::sans(11.5, 440.0))
                                 .color(k.c.text_muted)
                                 .w_full()
@@ -1857,74 +2050,7 @@ pub(super) fn settings_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                         .key("set-open-shortcuts"),
                 ),
         ],
-    );
-
-    let body = col()
-        .w_full()
-        .gap(18.0)
-        .child(appearance)
-        .child(settings_section_divider(k))
-        .child(core)
-        .child(settings_section_divider(k))
-        .child(core_mapping)
-        .child(settings_section_divider(k))
-        .child(templates)
-        .child(settings_section_divider(k))
-        .child(testing)
-        .child(settings_section_divider(k))
-        .child(workflow)
-        .child(settings_section_divider(k))
-        .child(subscriptions)
-        .child(settings_section_divider(k))
-        .child(network)
-        .child(settings_section_divider(k))
-        .child(sniffing_section)
-        .child(settings_section_divider(k))
-        .child(mux_fragment)
-        .child(settings_section_divider(k))
-        .child(dialing)
-        .child(settings_section_divider(k))
-        .child(log_section)
-        .child(settings_section_divider(k))
-        .child(servers_stats)
-        .child(settings_section_divider(k))
-        .child(updates_shortcuts_section)
-        .child(settings_section_divider(k))
-        .child(data);
-
-    let footer = row()
-        .w_full()
-        .gap(6.0)
-        .items_center()
-        .child(
-            text(t("settings.save_footer"))
-                .font(theme::sans(11.0, 440.0))
-                .color(k.c.text_faint)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        )
-        .child(cancel_button(k, "settings-cancel"))
-        .child(
-            primary_button(k, "Save")
-                .key("settings-save")
-                .on_press(|s: &mut State| {
-                    s.submit_settings();
-                }),
-        );
-
-    Dialog::new("dlg-settings", t("settings.title"))
-        .content_key("dlg-settings")
-        .open(true)
-        .width(620.0)
-        .height(660.0)
-        .body_padded(true)
-        .body_scrollable(true)
-        .description(t("settings.description"))
-        .child(body)
-        .footer(footer)
-        .on_close(|s: &mut State| s.close_dialog())
-        .build(k, layer);
+    )
 }
 
 fn core_rows(k: &Kit, cores: &CoreAvailability) -> El {
@@ -1943,4 +2069,46 @@ fn core_rows(k: &Kit, cores: &CoreAvailability) -> El {
             "XHTTP, Hysteria v1 and other Xray-only nodes",
             &cores.xray,
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Cx, Env, Runtime};
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let k = theme::kit_for(true, "");
+        let mut layer = vec![];
+        settings_dialog(s, &k, &mut layer);
+        rune_kit::root(col().w_full().h_full(), layer)
+    }
+
+    fn settle(rt: &mut Runtime<State>) {
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(1. / 60.);
+    }
+
+    #[test]
+    fn settings_pages_preserve_drafts_and_return_to_invalid_input() {
+        let mut s = State::new();
+        s.demo = true;
+        s.load_demo_data(true);
+        s.open_settings();
+        let mut rt = Runtime::new(s, view, (980., 640.), Env::new(true, 1.));
+        settle(&mut rt);
+        let save = rt.presented("settings-save").unwrap().0;
+        rt.click("settings-page-1");
+        settle(&mut rt);
+        assert!(rt.presented("set-mixed-port").is_some());
+        rt.update(|s, _| s.s_mixed_port = rune::TextEdit::new("0"));
+        rt.click("settings-page-5");
+        settle(&mut rt);
+        assert_eq!(rt.presented("settings-save").unwrap().0, save);
+        assert!(rt.presented("set-mixed-port").is_none());
+        rt.click("settings-save");
+        settle(&mut rt);
+        assert!(rt.presented("set-mixed-port").is_some());
+        assert!(rt.state.s_errors.mixed_port.is_some());
+    }
 }

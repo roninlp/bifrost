@@ -29,9 +29,9 @@ pub fn connections_pane(state: &State, k: &Kit, layer: &mut Vec<El>, narrow: boo
     pane = pane.child(status_strip(state, k, narrow, pad));
     if state.show_search() {
         pane = pane.child(search_row(state, k, pad));
-    }
-    if !state.snapshot.profiles.is_empty() {
-        pane = pane.child(list_controls(state, k, layer, pad));
+        if state.regex_visible || state.has_regex_filter() || !state.regex_input.text.is_empty() {
+            pane = pane.child(regex_row(state, k, pad));
+        }
         if state.batch_mode {
             pane = pane.child(batch_bar(state, k, layer, pad));
         }
@@ -632,7 +632,6 @@ fn hint_bar(state: &State, k: &Kit) -> El {
 // Search row
 // ---------------------------------------------------------------------------
 
-
 fn search_row(state: &State, k: &Kit, pad: f32) -> El {
     let total = {
         let group = state.group_sub_id();
@@ -682,14 +681,53 @@ fn search_row(state: &State, k: &Kit, pad: f32) -> El {
                 .key("search-count"),
         );
     }
-    r
+    let filtering =
+        state.regex_visible || state.has_regex_filter() || !state.regex_input.text.is_empty();
+    r = r.child(
+        IconButton::new(&ic::FILTER)
+            .variant(if filtering {
+                IconButtonVariant::Neutral
+            } else {
+                IconButtonVariant::GhostMuted
+            })
+            .label("Filter by regular expression")
+            .help("Filter remarks by regular expression")
+            .expanded(filtering)
+            .on_press(move |s: &mut State| {
+                s.regex_visible = !filtering;
+                if filtering {
+                    s.clear_regex_filter();
+                }
+            })
+            .build(k)
+            .key("btn-regex"),
+    );
+    r.child(
+        Button::new(if state.batch_mode { "Done" } else { "Select" })
+            .variant(if state.batch_mode {
+                ButtonVariant::Submit
+            } else {
+                ButtonVariant::Neutral
+            })
+            .control_size(ControlSize::Regular)
+            .help("Multi-select connections for batch actions")
+            .on_press(|s: &mut State| s.toggle_batch_mode())
+            .build(k)
+            .key("btn-select-mode"),
+    )
+    .child(
+        Button::new("View")
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Regular)
+            .leading_with(|c| icon(&ic::SETTINGS, 11.5).color(c))
+            .help("Columns, row height, orientation and drag sorting")
+            .on_press(|s: &mut State| s.open_view_dialog())
+            .build(k)
+            .key("btn-view-options"),
+    )
 }
 
-// ---------------------------------------------------------------------------
-// List controls: regex filter, view options, batch selection
-// ---------------------------------------------------------------------------
-
-fn list_controls(state: &State, k: &Kit, _layer: &mut Vec<El>, pad: f32) -> El {
+fn regex_row(state: &State, k: &Kit, pad: f32) -> El {
     let mut row_el = row()
         .key("list-controls")
         .w_full()
@@ -701,9 +739,9 @@ fn list_controls(state: &State, k: &Kit, _layer: &mut Vec<El>, pad: f32) -> El {
             el().grow(1.0).min_w(0.0).child(
                 TextInput::new(&state.regex_input)
                     .width(None)
-                    .placeholder("Filter remarks by regex (Enter)")
+                    .placeholder("Filter remarks by regular expression · Enter to apply")
                     .label("Remarks regex filter")
-                    .leading_icon(&ic::SEARCH)
+                    .leading_icon(&ic::FILTER)
                     .invalid(state.regex_error.is_some())
                     .on_key(
                         |s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx| -> bool {
@@ -712,13 +750,11 @@ fn list_controls(state: &State, k: &Kit, _layer: &mut Vec<El>, pad: f32) -> El {
                                     s.apply_regex_filter();
                                     true
                                 }
-                                rune::Key::Escape => {
-                                    if !s.regex_input.text.is_empty() || s.has_regex_filter() {
-                                        s.clear_regex_filter();
-                                        true
-                                    } else {
-                                        false
-                                    }
+                                rune::Key::Escape
+                                    if !s.regex_input.text.is_empty() || s.has_regex_filter() =>
+                                {
+                                    s.clear_regex_filter();
+                                    true
                                 }
                                 _ => false,
                             }
@@ -733,10 +769,13 @@ fn list_controls(state: &State, k: &Kit, _layer: &mut Vec<El>, pad: f32) -> El {
         let shown = state.visible_profiles().len();
         row_el = row_el
             .child(
-                text(format!("{shown} match{}", if shown == 1 { "" } else { "es" }))
-                    .font(theme::mono(10.5, 450.0))
-                    .color(k.c.text_faint)
-                    .key("regex-count"),
+                text(format!(
+                    "{shown} match{}",
+                    if shown == 1 { "" } else { "es" }
+                ))
+                .font(theme::mono(10.5, 450.0))
+                .color(k.c.text_faint)
+                .key("regex-count"),
             )
             .child(
                 IconButton::new(&ic::CLOSE)
@@ -749,30 +788,6 @@ fn list_controls(state: &State, k: &Kit, _layer: &mut Vec<El>, pad: f32) -> El {
                     .key("regex-clear"),
             );
     }
-    row_el = row_el
-        .child(
-            Button::new(if state.batch_mode { "Selecting" } else { "Select" })
-                .variant(if state.batch_mode {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Neutral
-                })
-                .control_size(ControlSize::Small)
-                .help("Multi-select connections for batch actions")
-                .on_press(|s: &mut State| s.toggle_batch_mode())
-                .build(k)
-                .key("btn-select-mode"),
-        )
-        .child(
-            Button::new("View")
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
-                .leading_with(|c| icon(&ic::SETTINGS, 11.5).color(c))
-                .help("Columns, row height, orientation and drag sorting")
-                .on_press(|s: &mut State| s.open_view_dialog())
-                .build(k)
-                .key("btn-view-options"),
-        );
     let mut col_el = col().w_full().child(row_el);
     if let Some(err) = &state.regex_error {
         col_el = col_el.child(
@@ -780,6 +795,9 @@ fn list_controls(state: &State, k: &Kit, _layer: &mut Vec<El>, pad: f32) -> El {
                 text(err.clone())
                     .font(theme::sans(11.0, 450.0))
                     .color(k.c.warning.fg)
+                    .w_full()
+                    .wrap()
+                    .wrap_anywhere()
                     .key("regex-error"),
             ),
         );
@@ -792,6 +810,7 @@ fn batch_bar(state: &State, k: &Kit, layer: &mut Vec<El>, pad: f32) -> El {
     let n = ids.len();
     let move_open = state.menu == Some(MenuKind::BatchMove);
     let move_trigger = Button::new("Move to")
+        .disabled(n == 0)
         .variant(ButtonVariant::Neutral)
         .control_size(ControlSize::Small)
         .help("Move selected connections to a group")
@@ -858,95 +877,88 @@ fn batch_bar(state: &State, k: &Kit, layer: &mut Vec<El>, pad: f32) -> El {
                 .on_press(|s: &mut State| s.clear_multi_selected())
                 .build(k)
                 .key("batch-clear"),
-        )
-        .child(
-            Button::new("Done")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut State| s.toggle_batch_mode())
-                .build(k)
-                .key("batch-done"),
         );
+    let trigger = |label: &'static str, key: &'static str, kind: MenuKind| {
+        let open = state.menu.as_ref() == Some(&kind);
+        Button::new(label)
+            .control_size(ControlSize::Small)
+            .disabled(n == 0)
+            .trailing_with(|c| icon(&ic::CHEVRON_DOWN, 10.0).color(c))
+            .on_press(move |s: &mut State| s.menu = (!open).then(|| kind.clone()))
+            .build(k)
+            .key(key)
+    };
+    let tests = Menu::new("menu-batch-test")
+        .trigger(trigger("Test", "batch-test", MenuKind::BatchTest))
+        .placement(Placement::BottomStart)
+        .item(
+            MenuItem::new("TCP latency")
+                .key("batch-test-tcp")
+                .on_select(|s: &mut State| {
+                    s.menu = None;
+                    s.batch_test(false)
+                }),
+        )
+        .item(
+            MenuItem::new("Real delay")
+                .key("batch-test-real")
+                .on_select(|s: &mut State| {
+                    s.menu = None;
+                    s.batch_test(true)
+                }),
+        )
+        .item(
+            MenuItem::new("Download speed")
+                .key("batch-test-speed")
+                .on_select(|s: &mut State| {
+                    s.menu = None;
+                    s.batch_speed()
+                }),
+        )
+        .item(
+            MenuItem::new("UDP")
+                .key("batch-test-udp")
+                .on_select(|s: &mut State| {
+                    s.menu = None;
+                    s.batch_udp()
+                }),
+        )
+        .open(state.menu == Some(MenuKind::BatchTest))
+        .on_close(|s: &mut State| s.menu = None)
+        .build(k, layer);
+    use bifrost_core::ReorderAction;
+    let mut order = Menu::new("menu-batch-order")
+        .trigger(trigger("Reorder", "batch-order", MenuKind::BatchOrder))
+        .placement(Placement::BottomStart);
+    for (title, key, action) in [
+        ("Move to top", "batch-top", ReorderAction::Top),
+        ("Move up", "batch-up", ReorderAction::Up),
+        ("Move down", "batch-down", ReorderAction::Down),
+        ("Move to bottom", "batch-bottom", ReorderAction::Bottom),
+    ] {
+        order = order.item(
+            MenuItem::new(title)
+                .key(key)
+                .on_select(move |s: &mut State| {
+                    s.menu = None;
+                    s.batch_reorder(action)
+                }),
+        );
+    }
+    let order = order
+        .open(state.menu == Some(MenuKind::BatchOrder))
+        .on_close(|s: &mut State| s.menu = None)
+        .build(k, layer);
     let actions = row()
         .w_full()
-        .gap(5.0)
+        .gap(6.0)
         .items_center()
         .flex_wrap()
-        .child(
-            Button::new("Test TCP")
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
-                .disabled(n == 0)
-                .on_press(|s: &mut State| s.batch_test(false))
-                .build(k)
-                .key("batch-test-tcp"),
-        )
-        .child(
-            Button::new("Test real")
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
-                .disabled(n == 0)
-                .on_press(|s: &mut State| s.batch_test(true))
-                .build(k)
-                .key("batch-test-real"),
-        )
-        .child(
-            Button::new("Test speed")
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
-                .disabled(n == 0)
-                .on_press(|s: &mut State| s.batch_speed())
-                .build(k)
-                .key("batch-test-speed"),
-        )
-        .child(
-            Button::new("Test UDP")
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
-                .disabled(n == 0)
-                .on_press(|s: &mut State| s.batch_udp())
-                .build(k)
-                .key("batch-test-udp"),
-        )
+        .child(tests)
         .child(move_el)
+        .child(order)
         .child(
-            Button::new("Up")
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
-                .disabled(n == 0)
-                .on_press(|s: &mut State| s.batch_reorder(bifrost_core::ReorderAction::Up))
-                .build(k)
-                .key("batch-up"),
-        )
-        .child(
-            Button::new("Down")
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
-                .disabled(n == 0)
-                .on_press(|s: &mut State| s.batch_reorder(bifrost_core::ReorderAction::Down))
-                .build(k)
-                .key("batch-down"),
-        )
-        .child(
-            Button::new("Top")
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
-                .disabled(n == 0)
-                .on_press(|s: &mut State| s.batch_reorder(bifrost_core::ReorderAction::Top))
-                .build(k)
-                .key("batch-top"),
-        )
-        .child(
-            Button::new("Bottom")
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
-                .disabled(n == 0)
-                .on_press(|s: &mut State| s.batch_reorder(bifrost_core::ReorderAction::Bottom))
-                .build(k)
-                .key("batch-bottom"),
-        )
-        .child(
-            Button::new("Export")
+            Button::new("Copy links")
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Small)
                 .disabled(n == 0)
@@ -970,28 +982,24 @@ fn batch_bar(state: &State, k: &Kit, layer: &mut Vec<El>, pad: f32) -> El {
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Small)
                 .disabled(n == 0)
-                .on_press(|s: &mut State| s.batch_delete())
+                .on_press(|s: &mut State| s.dialog = crate::state::Dialog::ConfirmBatchDelete)
                 .build(k)
                 .key("batch-delete"),
         );
 
-    row()
-        .w_full()
-        .px(pad)
-        .pb(8.0)
-        .child(
-            col()
-                .key("batch-bar")
-                .w_full()
-                .gap(6.0)
-                .px(10.0)
-                .py(8.0)
-                .radius(8.0)
-                .fill(k.c.layer_01)
-                .border(1.0, k.c.border_weak)
-                .child(top)
-                .child(actions),
-        )
+    row().w_full().px(pad).pb(8.0).child(
+        col()
+            .key("batch-bar")
+            .w_full()
+            .gap(6.0)
+            .px(10.0)
+            .py(8.0)
+            .radius(8.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_weak)
+            .child(top)
+            .child(actions),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1063,8 +1071,16 @@ fn list_area(state: &State, k: &Kit, pad: f32) -> El {
                         })
                         .variant(IconButtonVariant::GhostMuted)
                         .control_size(ControlSize::Mini)
-                        .label(if collapsed { "Expand group" } else { "Collapse group" })
-                        .help(if collapsed { "Expand group" } else { "Collapse group" })
+                        .label(if collapsed {
+                            "Expand group"
+                        } else {
+                            "Collapse group"
+                        })
+                        .help(if collapsed {
+                            "Expand group"
+                        } else {
+                            "Collapse group"
+                        })
                         .on_press(move |s: &mut State| s.toggle_group_collapsed(&gid))
                         .build(k)
                         .key(format!("group-toggle-{}", id)),
@@ -1106,7 +1122,30 @@ fn list_area(state: &State, k: &Kit, pad: f32) -> El {
         }
     }
 
-    let horizontal = state.snapshot.settings.view.orientation == ListOrientation::Horizontal;
+    let view = &state.snapshot.settings.view;
+    let horizontal = view.orientation == ListOrientation::Horizontal;
+    // Keep a readable name column. Extra columns scroll together, rather
+    // than collapsing every cell to a few characters on smaller windows.
+    let mut minimum = 154.0 + pad * 2.0;
+    for (shown, width) in [
+        (state.batch_mode, 16.),
+        (view.drag_sort, 14.),
+        (view.show_protocol, 46.),
+        (view.show_address, 154.),
+        (view.show_port, 42.),
+        (view.show_network, 48.),
+        (view.show_security, 52.),
+        (view.show_subscription, 78.),
+        (view.show_delay, 78.),
+        (view.show_speed, 88.),
+        (view.show_ip && !view.hide_ip_column, 110.),
+        (view.show_today, 92.),
+        (view.show_total, 100.),
+    ] {
+        if shown {
+            minimum += width + 8.0;
+        }
+    }
     let content = if horizontal {
         row()
             .w_full()
@@ -1124,7 +1163,7 @@ fn list_area(state: &State, k: &Kit, pad: f32) -> El {
             .gap(1.0)
             .children(children)
     };
-    col()
+    let list = col()
         .key("connection-list")
         .role("list")
         .w_full()
@@ -1134,7 +1173,18 @@ fn list_area(state: &State, k: &Kit, pad: f32) -> El {
             stick_bottom: false,
         })
         .scroll_edge_fade(12.0)
-        .child(content)
+        .child(content);
+    if horizontal {
+        list
+    } else {
+        row()
+            .key("connection-columns")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll_x()
+            .child(list.min_w(minimum))
+    }
 }
 
 fn center_state(body: El, k: &Kit) -> El {
@@ -1384,27 +1434,29 @@ fn connection_row(state: &State, p: &bifrost_core::Profile, k: &Kit) -> El {
     let ember = theme::brand(k.dark);
     let day = bifrost_core::now_unix() / 86_400;
 
-    let mut title_row = row().gap(6.0).items_center().child(
+    let mut title_row = row().w_full().gap(6.0).items_center().child(
         text(p.display_name().to_owned())
-            .font(theme::sans(if compact { 12.5 } else if horizontal { 13.0 } else { 13.5 }, 550.0))
+            .font(theme::sans(
+                if compact {
+                    12.5
+                } else if horizontal {
+                    13.0
+                } else {
+                    13.5
+                },
+                550.0,
+            ))
             .color(k.c.text_base)
             .min_w(0.0)
             .truncate()
+            .help_when_truncated(p.display_name().to_owned())
             .key("row-name"),
     );
     if active {
         title_row = title_row.child(
-            row()
+            widgets::dot(k.c.success.fg, 6.0)
                 .key("row-active")
-                .gap(4.0)
-                .items_center()
-                .shrink()
-                .child(widgets::dot(k.c.success.fg, 5.0))
-                .child(
-                    text("Active")
-                        .font(theme::sans(11.0, 500.0))
-                        .color(k.c.text_muted),
-                ),
+                .help("Active connection"),
         );
     }
 
@@ -1419,13 +1471,11 @@ fn connection_row(state: &State, p: &bifrost_core::Profile, k: &Kit) -> El {
         .grow(1.0)
         .min_w(0.0)
         .gap(if compact { 0.0 } else { 1.0 })
-        .child(
-            if state.batch_mode {
-                title_row.key("row-title-selectable")
-            } else {
-                title_row
-            },
-        );
+        .child(if state.batch_mode {
+            title_row.key("row-title-selectable")
+        } else {
+            title_row
+        });
     let title_block = if compact {
         title_block
     } else {
@@ -1457,9 +1507,14 @@ fn connection_row(state: &State, p: &bifrost_core::Profile, k: &Kit) -> El {
         push(
             text(text_tag.to_owned())
                 .font(theme::mono(9.5, 550.0))
-                .color(if selected { k.c.text_muted } else { k.c.text_faint })
+                .color(if selected {
+                    k.c.text_muted
+                } else {
+                    k.c.text_faint
+                })
                 .w(w)
                 .min_w(0.0)
+                .truncate()
                 .key("col-protocol"),
             &mut cells,
         );
@@ -1480,7 +1535,7 @@ fn connection_row(state: &State, p: &bifrost_core::Profile, k: &Kit) -> El {
     }
     if view.show_address {
         let addr = p.address.clone();
-        let w = auto_width(&addr, 168.0, 250.0);
+        let w = auto_width(&addr, if state.batch_mode { 142.0 } else { 162.0 }, 250.0);
         push(
             text(addr.clone())
                 .font(theme::mono(11.0, 450.0))
@@ -1502,6 +1557,7 @@ fn connection_row(state: &State, p: &bifrost_core::Profile, k: &Kit) -> El {
                 .color(k.c.text_muted)
                 .w(w)
                 .min_w(0.0)
+                .truncate()
                 .key("col-port"),
             &mut cells,
         );
@@ -1515,6 +1571,7 @@ fn connection_row(state: &State, p: &bifrost_core::Profile, k: &Kit) -> El {
                 .color(k.c.text_faint)
                 .w(w)
                 .min_w(0.0)
+                .truncate()
                 .key("col-network"),
             &mut cells,
         );
@@ -1528,6 +1585,7 @@ fn connection_row(state: &State, p: &bifrost_core::Profile, k: &Kit) -> El {
                 .color(k.c.text_faint)
                 .w(w)
                 .min_w(0.0)
+                .truncate()
                 .key("col-security"),
             &mut cells,
         );
@@ -1617,7 +1675,11 @@ fn connection_row(state: &State, p: &bifrost_core::Profile, k: &Kit) -> El {
                 };
                 text(label.clone())
                     .font(theme::mono(10.5, 450.0))
-                    .color(if active { k.c.text_muted } else { k.c.text_faint })
+                    .color(if active {
+                        k.c.text_muted
+                    } else {
+                        k.c.text_faint
+                    })
                     .w(auto_width(&label, 88.0, 130.0))
                     .min_w(0.0)
                     .truncate()
@@ -1712,11 +1774,7 @@ fn connection_row(state: &State, p: &bifrost_core::Profile, k: &Kit) -> El {
                 .items_center()
                 .justify_center()
                 .radius(4.0)
-                .fill(if checked {
-                    ember
-                } else {
-                    Color::TRANSPARENT
-                })
+                .fill(if checked { ember } else { Color::TRANSPARENT })
                 .border(1.0, if checked { ember } else { k.c.border_weak })
                 .child(
                     text(if checked { "✓" } else { "" })
@@ -1750,7 +1808,7 @@ fn connection_row(state: &State, p: &bifrost_core::Profile, k: &Kit) -> El {
     };
 
     let row_el = if horizontal {
-        let mut card_cells = row().w_full().gap(6.0).items_center();
+        let mut card_cells = row().w_full().flex_wrap().gap(6.0).items_center();
         for c in cells {
             card_cells = card_cells.child(c);
         }
@@ -1768,12 +1826,26 @@ fn connection_row(state: &State, p: &bifrost_core::Profile, k: &Kit) -> El {
             .cursor(Cursor::Pointer)
             .w(356.0)
             .shrink()
-            .min_h(if compact { 54.0 } else if row_h <= 54.0 { 70.0 } else { 78.0 })
-            .px(9.0).py(8.0)
+            .min_h(if compact {
+                54.0
+            } else if row_h <= 54.0 {
+                70.0
+            } else {
+                78.0
+            })
+            .px(9.0)
+            .py(8.0)
             .gap(4.0)
             .radius(8.0)
-            .fill(if selected { k.c.layer_01 } else { k.c.layer_01 })
-            .border(1.0, if selected { k.c.border_strong } else { k.c.border_weak })
+            .fill(k.c.layer_01)
+            .border(
+                1.0,
+                if selected {
+                    k.c.border_strong
+                } else {
+                    k.c.border_weak
+                },
+            )
             .hover_fill(k.c.hover)
             .children(leading)
             .child(

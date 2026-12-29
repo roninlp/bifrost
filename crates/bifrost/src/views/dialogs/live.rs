@@ -12,7 +12,7 @@ pub(super) fn logs_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
     } else {
         "app log".to_string()
     };
-    let mut body = col().w_full().gap(10.0);
+    let mut body = col().w_full().h_full().min_h(0.).gap(14.0);
     body = body.child(
         row()
             .w_full()
@@ -31,13 +31,16 @@ pub(super) fn logs_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                 ),
             )
             .child(
-                SegmentedControl::new(&[t("logs.app_source"), t("logs.core_source")], Some(if state.log_source_core { 1 } else { 0 }))
-                    .key("log-source")
-                    .width(Some(200.0))
-                    .on_pick(|s: &mut State, i: usize, _tx: &mut Tx| {
-                        s.log_source_core = i == 1;
-                    })
-                    .build(k),
+                SegmentedControl::new(
+                    &[t("logs.app_source"), t("logs.core_source")],
+                    Some(if state.log_source_core { 1 } else { 0 }),
+                )
+                .key("log-source")
+                .width(Some(200.0))
+                .on_pick(|s: &mut State, i: usize, _tx: &mut Tx| {
+                    s.log_source_core = i == 1;
+                })
+                .build(k),
             ),
     );
     body = body.child(
@@ -129,42 +132,19 @@ pub(super) fn logs_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
         }
     }
     body = body.child(
-        el()
-            .w_full()
-            .h(380.0)
+        el().w_full()
+            .grow(1.0)
             .min_h(0.0)
             .fill(k.c.layer_01)
             .border(1.0, k.c.border_weak)
             .radius(6.0)
             .padding(10.0)
-            .scroll(ScrollSpec { stick_bottom: false })
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
             .child(list)
             .key("log-scroll"),
     );
-
-    let footer = row()
-        .w_full()
-        .gap(6.0)
-        .items_center()
-        .child(
-            text(if state.log_paused {
-                "Auto-refresh paused"
-            } else if state.log_auto_refresh {
-                "Refreshes the core log tail about once a second while open."
-            } else {
-                "Auto-refresh off — use Refresh to re-read the core log."
-            })
-            .font(theme::sans(11.0, 440.0))
-            .color(k.c.text_faint)
-            .grow(1.0)
-            .min_w(0.0)
-            .truncate(),
-        )
-        .child(
-            primary_button(k, t("common.close"))
-                .key("logs-close")
-                .on_press(|s: &mut State| s.close_dialog()),
-        );
 
     Dialog::new("dlg-logs", t("logs.title"))
         .content_key("dlg-logs")
@@ -173,9 +153,7 @@ pub(super) fn logs_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
         .height(580.0)
         .body_padded(true)
         .body_scrollable(false)
-        .description(t("logs.description"))
         .child(body)
-        .footer(footer)
         .on_close(|s: &mut State| s.close_dialog())
         .build(k, layer);
 }
@@ -187,17 +165,43 @@ pub(super) fn logs_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
 pub(super) fn clash_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
     let snap = &state.snapshot;
     let unavailable: Option<&'static str> = match &snap.engine {
-        bifrost_core::EngineStatus::Running { core: CoreKind::SingBox, .. }
-        | bifrost_core::EngineStatus::Starting { core: CoreKind::SingBox, .. } => None,
-        bifrost_core::EngineStatus::Running { core: CoreKind::Xray, .. }
-        | bifrost_core::EngineStatus::Starting { core: CoreKind::Xray, .. } => {
-            Some(t("clash.unavailable_xray"))
+        bifrost_core::EngineStatus::Running {
+            core: CoreKind::SingBox,
+            ..
         }
+        | bifrost_core::EngineStatus::Starting {
+            core: CoreKind::SingBox,
+            ..
+        } => None,
+        bifrost_core::EngineStatus::Running {
+            core: CoreKind::Xray,
+            ..
+        }
+        | bifrost_core::EngineStatus::Starting {
+            core: CoreKind::Xray,
+            ..
+        } => Some(t("clash.unavailable_xray")),
         _ => Some(t("clash.unavailable_stopped")),
     };
-    let busy = state.updates_job.is_some();
-    let _ = busy;
-    let mut body = col().w_full().gap(12.0);
+    let mut body = col().w_full().h_full().min_h(0.).gap(14.0);
+    let current_interval = snap.settings.clash.connections_interval_ms;
+    let interval_idx = [500u32, 1000, 2000, 5000]
+        .iter()
+        .position(|ms| *ms >= current_interval)
+        .unwrap_or(3);
+    let interval = if state.clash_tab == 0 && unavailable.is_none() {
+        SegmentedControl::new(&["0.5s", "1s", "2s", "5s"], Some(interval_idx))
+            .key("clash-conn-interval")
+            .label(t("clash.interval"))
+            .width(Some(230.0))
+            .on_pick(|s: &mut State, i: usize, _tx: &mut Tx| {
+                let ms = [500u32, 1000, 2000, 5000][i.min(3)];
+                s.set_clash_connections_interval(ms);
+            })
+            .build(k)
+    } else {
+        el()
+    };
     body = body.child(
         row()
             .w_full()
@@ -214,29 +218,27 @@ pub(super) fn clash_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                     Some(state.clash_tab.min(2)),
                 )
                 .key("clash-tabs")
-                .width(Some(310.0))
+                .width(Some(330.0))
                 .on_pick(|s: &mut State, i: usize, _tx: &mut Tx| {
                     s.clash_tab = i;
                 })
                 .build(k),
             )
+            .child(el().grow(1.).min_w(0.))
             .child(
-                Switch::new(state.clash_paused)
-                    .label(t("clash.pause"))
-                    .hide_label()
+                Switch::new(!state.clash_paused)
+                    .label(t("clash.auto_refresh"))
                     .on_toggle(|s: &mut State| s.clash_paused = !s.clash_paused)
                     .build(k)
                     .key("clash-pause"),
             )
+            .child(interval)
             .child(
-                text(t("clash.pause").to_owned())
-                    .font(theme::sans(11.5, 460.0))
-                    .color(k.c.text_muted),
-            )
-            .child(
-                Button::new(t("clash.refresh_now"))
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Small)
+                IconButton::new(&ic::REFRESH)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Regular)
+                    .label(t("clash.refresh_now"))
+                    .help(t("clash.refresh_now"))
                     .on_press(|s: &mut State| s.refresh_clash_now())
                     .build(k)
                     .key("clash-refresh"),
@@ -261,7 +263,7 @@ pub(super) fn clash_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                         .key("clash-unavailable"),
                 )
                 .child(
-                    text("The sing-box pool exposes /connections and /proxies through its local Clash API.")
+                    text("Choose a sing-box connection to view live traffic.")
                         .font(theme::sans(11.5, 440.0))
                         .color(k.c.text_muted)
                         .w_full()
@@ -281,48 +283,14 @@ pub(super) fn clash_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
             body = body.child(e);
         }
     }
-    if !matches!(state.clash_tab, 2) || unavailable.is_some() {
-        body = body.child(
-            text(t("clash.ipv6_note").to_owned())
-                .font(theme::sans(11.0, 440.0))
-                .color(k.c.text_faint)
-                .w_full()
-                .wrap(),
-        );
-    }
-
-    let footer = row()
-        .w_full()
-        .gap(6.0)
-        .items_center()
-        .child(
-            text(format!(
-                "Auto-refresh: connections {} ms · proxies {} ms",
-                snap.settings.clash.connections_interval_ms,
-                snap.settings.clash.proxies_interval_ms
-            ))
-            .font(theme::mono(11.0, 450.0))
-            .color(k.c.text_faint)
-            .grow(1.0)
-            .min_w(0.0)
-            .truncate(),
-        )
-        .child(
-            primary_button(k, t("common.close"))
-                .key("clash-close")
-                .on_press(|s: &mut State| s.close_dialog()),
-        );
-
     Dialog::new("dlg-clash", t("clash.title"))
         .content_key("dlg-clash")
         .open(true)
         .width(880.0)
-        .height(640.0)
+        .height(if unavailable.is_some() { 300.0 } else { 590.0 })
         .body_padded(true)
         .body_scrollable(false)
-        .description(t("clash.description"))
         .child(body)
-        .footer(footer)
         .on_close(|s: &mut State| s.close_dialog())
         .build(k, layer);
 }
@@ -330,11 +298,6 @@ pub(super) fn clash_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
 fn clash_connections_tab(state: &State, k: &Kit) -> Vec<El> {
     let snap = &state.snapshot;
     let mut out = Vec::new();
-    let current_interval = snap.settings.clash.connections_interval_ms;
-    let interval_idx = [500u32, 1000, 2000, 5000]
-        .iter()
-        .position(|ms| *ms >= current_interval)
-        .unwrap_or(3);
     let sort_row = row()
         .w_full()
         .gap(8.0)
@@ -362,19 +325,16 @@ fn clash_connections_tab(state: &State, k: &Kit) -> Vec<El> {
             .build(k),
         )
         .child(
-            text("Refresh".to_owned())
-                .font(theme::sans(11.5, 480.0))
-                .color(k.c.text_muted),
-        )
-        .child(
-            SegmentedControl::new(&["0.5s", "1s", "2s", "5s"], Some(interval_idx))
-                .key("clash-conn-interval")
-                .width(Some(190.0))
-                .on_pick(|s: &mut State, i: usize, _tx: &mut Tx| {
-                    let ms = [500u32, 1000, 2000, 5000][i.min(3)];
-                    s.set_clash_connections_interval(ms);
-                })
-                .build(k),
+            el().grow(1.0).min_w(140.0).child(
+                TextInput::new(&state.clash_filter)
+                    .width(None)
+                    .leading_icon(&ic::SEARCH)
+                    .placeholder("Filter connections")
+                    .label("Filter connections")
+                    .on_edit(|s: &mut State| &mut s.clash_filter)
+                    .build(k)
+                    .key("clash-filter"),
+            ),
         )
         .child(
             Button::new(t("clash.close_all"))
@@ -384,18 +344,6 @@ fn clash_connections_tab(state: &State, k: &Kit) -> Vec<El> {
                 .on_press(|s: &mut State| s.close_all_clash_connections_action())
                 .build(k)
                 .key("clash-close-all"),
-        )
-        .child(
-            el().grow(1.0).min_w(140.0).child(
-                TextInput::new(&state.clash_filter)
-                    .width(None)
-                    .leading_icon(&ic::SEARCH)
-                    .placeholder("Filter host / rule / chains")
-                    .label("Filter connections")
-                    .on_edit(|s: &mut State| &mut s.clash_filter)
-                    .build(k)
-                    .key("clash-filter"),
-            ),
         );
     out.push(sort_row);
     if let Some(err) = &snap.clash_error {
@@ -423,7 +371,9 @@ fn clash_connections_tab(state: &State, k: &Kit) -> Vec<El> {
                 .cmp(&b.rule)
                 .then(a.rule_payload.cmp(&b.rule_payload))
         }),
-        "traffic" => records.sort_by(|a, b| (b.upload + b.download).cmp(&(a.upload + a.download))),
+        "traffic" => {
+            records.sort_by_key(|c| std::cmp::Reverse(c.upload.saturating_add(c.download)))
+        }
         "chains" => records.sort_by(|a, b| a.chains.cmp(&b.chains)),
         "age" => records.sort_by(|a, b| a.start.cmp(&b.start)),
         _ => records.sort_by(|a, b| {
@@ -594,9 +544,11 @@ fn clash_connections_tab(state: &State, k: &Kit) -> Vec<El> {
     }
     let table = el()
         .w_full()
-        .h(390.0)
+        .grow(1.0)
         .min_h(0.0)
-        .scroll(ScrollSpec { stick_bottom: false })
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
         .child(col().w_full().pr(4.0).child(header).child(rows));
     out.push(table);
     out
@@ -630,7 +582,7 @@ fn clash_proxies_tab(state: &State, k: &Kit) -> Vec<El> {
                 .build(k),
         )
         .child(
-            text("Click a member to switch the selector/group via PUT /proxies/:group.")
+            text("Select a server to switch the group.")
                 .font(theme::sans(11.0, 440.0))
                 .color(k.c.text_faint)
                 .grow(1.0)
@@ -758,9 +710,11 @@ fn clash_proxies_tab(state: &State, k: &Kit) -> Vec<El> {
     }
     let scroll = el()
         .w_full()
-        .h(400.0)
+        .grow(1.0)
         .min_h(0.0)
-        .scroll(ScrollSpec { stick_bottom: false })
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
         .child(groups);
     out.push(scroll);
     out
@@ -820,154 +774,11 @@ fn clash_mixin_tab(state: &State, k: &Kit) -> Vec<El> {
             .min_w(0.0)
             .truncate(),
         );
-    vec![col()
-        .w_full()
-        .gap(10.0)
-        .child(col().w_full().gap(10.0).children(col_children))
-        .child(row_btn)]
-}
-
-// ---------------------------------------------------------------------------
-// 3.10 Keyboard shortcuts
-// ---------------------------------------------------------------------------
-
-pub(super) fn shortcuts_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
-    let mut body = col().w_full().gap(12.0);
-    body = body.child(
+    vec![
         col()
             .w_full()
-            .gap(8.0)
-            .child(
-                Switch::new(state.shortcuts_in_app)
-                    .label(t("shortcuts.in_app"))
-                    .description("Handled by the main window; ignored while a dialog is open.")
-                    .on_toggle(|s: &mut State| s.shortcuts_in_app = !s.shortcuts_in_app)
-                    .build(k)
-                    .key("shortcuts-in-app"),
-            )
-            .child(
-                Switch::new(state.shortcuts_global)
-                    .label(t("shortcuts.global"))
-                    .description("Show window, connect, cycle server, multi-test, system proxy, TUN.")
-                    .on_toggle(|s: &mut State| s.shortcuts_global = !s.shortcuts_global)
-                    .build(k)
-                    .key("shortcuts-global"),
-            ),
-    );
-    body = body.child(
-        text(t("shortcuts.global_note").to_owned())
-            .font(theme::sans(11.0, 440.0))
-            .color(k.c.text_faint)
-            .w_full()
-            .wrap(),
-    );
-    if let Some(err) = &state.shortcuts_error {
-        body = body.child(error_line(k, err));
-    }
-    body = body.child(
-        text(t("shortcuts.binding_hint").to_owned())
-            .font(theme::sans(11.0, 440.0))
-            .color(k.c.text_muted)
-            .w_full()
-            .wrap(),
-    );
-    let mut rows = col().w_full().gap(4.0);
-    for (idx, action) in HOTKEY_ACTIONS.iter().enumerate() {
-        let idx_edit = idx;
-        let mut r = row()
-            .w_full()
             .gap(10.0)
-            .py(4.0)
-            .items_center()
-            .key(format!("shortcut-row-{}", action.id))
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(1.0)
-                    .child(
-                        row()
-                            .gap(6.0)
-                            .items_center()
-                            .child(
-                                text(action.label.to_owned())
-                                    .font(theme::sans(12.0, 520.0))
-                                    .color(k.c.text_base),
-                            )
-                            .child(if action.global {
-                                text("GLOBAL")
-                                    .font(theme::caps(8.5))
-                                    .color(k.c.text_faint)
-                            } else {
-                                el()
-                            }),
-                    )
-                    .child(
-                        text(action.description.to_owned())
-                            .font(theme::sans(11.0, 440.0))
-                            .color(k.c.text_muted)
-                            .w_full()
-                            .truncate(),
-                    ),
-            );
-        if let Some((_, edit)) = state.shortcut_drafts.get(idx) {
-            r = r.child(
-                TextInput::new(edit)
-                    .width(Some(190.0))
-                    .label(format!("{} shortcut", action.label))
-                    .placeholder("Disabled")
-                    .on_edit(move |s: &mut State| &mut s.shortcut_drafts[idx_edit].1)
-                    .build(k)
-                    .key(format!("shortcut-input-{}", action.id)),
-            );
-        }
-        rows = rows.child(r);
-    }
-    body = body.child(
-        el()
-            .w_full()
-            .h(360.0)
-            .min_h(0.0)
-            .scroll(ScrollSpec { stick_bottom: false })
-            .child(rows),
-    );
-
-    let footer = row()
-        .w_full()
-        .gap(6.0)
-        .items_center()
-        .child(
-            Button::new(t("shortcuts.reset_defaults"))
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut State| s.reset_shortcut_drafts())
-                .build(k)
-                .key("shortcuts-reset"),
-        )
-        .child(el().grow(1.0))
-        .child(
-            cancel_button(k, "shortcuts-cancel"),
-        )
-        .child(
-            primary_button(k, t("shortcuts.save"))
-                .key("shortcuts-save")
-                .on_press(|s: &mut State| {
-                    if s.save_shortcuts() {
-                        s.close_dialog();
-                    }
-                }),
-        );
-
-    Dialog::new("dlg-shortcuts", t("shortcuts.title"))
-        .content_key("dlg-shortcuts")
-        .open(true)
-        .width(700.0)
-        .height(620.0)
-        .body_padded(true)
-        .body_scrollable(false)
-        .description(t("shortcuts.description"))
-        .child(body)
-        .footer(footer)
-        .on_close(|s: &mut State| s.close_dialog())
-        .build(k, layer);
+            .child(col().w_full().gap(10.0).children(col_children))
+            .child(row_btn),
+    ]
 }

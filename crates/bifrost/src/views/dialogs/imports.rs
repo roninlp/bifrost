@@ -55,7 +55,7 @@ pub(super) fn add_sub_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
         }
     }
     body = body.child(
-        text("Base64 lists, plain share links and Clash YAML are supported. Connections load automatically.")
+        text("Supports Base64, share links and Clash YAML.")
             .font(theme::sans(11.5, 440.0))
             .color(k.c.text_muted)
             .w_full()
@@ -84,7 +84,6 @@ pub(super) fn add_sub_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
         .width(500.0)
         .body_padded(true)
         .body_scrollable(true)
-        .description("Subscribe to a provider link to keep its servers up to date.")
         .child(body)
         .footer(footer)
         .on_close(|s: &mut State| {
@@ -107,7 +106,9 @@ pub(super) fn import_links_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
             !l.is_empty() && !l.starts_with('#') && l.contains("://")
         })
         .count();
-    let mut body = col().w_full().gap(12.0)
+    let mut body = col()
+        .w_full()
+        .gap(12.0)
         .child(
             TextArea::new(&state.import_text)
                 .rows(7)
@@ -123,7 +124,10 @@ pub(super) fn import_links_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                 .key("import-text"),
         )
         .child(
-            row().w_full().gap(8.0).items_center()
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
                 .child(
                     Button::new("Paste from clipboard")
                         .variant(ButtonVariant::Neutral)
@@ -135,9 +139,16 @@ pub(super) fn import_links_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                 )
                 .child(el().grow(1.0).min_w(0.0))
                 .child(
-                    row().key("import-count").gap(5.0).items_center()
+                    row()
+                        .key("import-count")
+                        .gap(5.0)
+                        .items_center()
                         .child(widgets::dot(
-                            if link_count > 0 { k.c.success.fg } else { k.c.text_faint },
+                            if link_count > 0 {
+                                k.c.success.fg
+                            } else {
+                                k.c.text_faint
+                            },
                             5.0,
                         ))
                         .child(
@@ -170,7 +181,7 @@ pub(super) fn import_links_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
                 .build(k),
         )
         .child(
-            text("Each link becomes a connection in this local group. An existing group with the same name is reused.")
+            text("An existing group with the same name will be reused.")
                 .font(theme::sans(11.5, 440.0))
                 .color(k.c.text_muted)
                 .w_full()
@@ -202,7 +213,7 @@ pub(super) fn import_links_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
         .width(560.0)
         .body_padded(true)
         .body_scrollable(true)
-        .description("Paste share links, one per line. They are added to a local group you can rename later.")
+        .description("Paste one share link per line.")
         .child(body)
         .footer(footer)
         .on_close(|s: &mut State| {
@@ -289,7 +300,7 @@ pub(super) fn custom_config_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) 
                 .key("custom-config"),
         )
         .child(
-            text("Stored verbatim as a full Xray or sing-box config. Bifrost adds a local mixed inbound on the configured mixed port when connecting.")
+            text("Use trusted JSON only. Bifrost adds a local mixed inbound when connecting.")
                 .font(theme::sans(11.5, 440.0))
                 .color(k.c.text_muted)
                 .w_full()
@@ -318,7 +329,6 @@ pub(super) fn custom_config_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) 
         .width(580.0)
         .body_padded(true)
         .body_scrollable(true)
-        .description("Store a full Xray or sing-box JSON config as a connection.")
         .child(body)
         .footer(footer)
         .on_close(|s: &mut State| {

@@ -119,3 +119,14 @@ icon!(
     "bifrost-clock",
     r#"<circle cx="8" cy="8" r="5.6" stroke="currentColor"/><path d="M8 4.9V8L10.1 9.3" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/>"#
 );
+
+icon!(
+    MORE,
+    "bifrost-more",
+    r#"<path d="M3 8h.01M8 8h.01M13 8h.01" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/>"#
+);
+icon!(
+    FILTER,
+    "bifrost-filter",
+    r#"<path d="M1.5 3.5h13M4 8h8M6.5 12.5h3" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>"#
+);

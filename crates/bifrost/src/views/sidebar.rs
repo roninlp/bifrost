@@ -272,12 +272,12 @@ pub fn sidebar(state: &State, k: &Kit, narrow: bool) -> El {
             .child(
                 row()
                     .w_full()
-                    .gap(2.0)
+                    .justify_between()
                     .items_center()
                     .child(if narrow {
                         IconButton::new(&ic::SETTINGS)
                             .variant(IconButtonVariant::GhostMuted)
-                            .control_size(ControlSize::Small)
+                            .control_size(ControlSize::Regular)
                             .label(t("nav.settings"))
                             .help(t("nav.settings"))
                             .on_press(|s: &mut State| s.open_settings())
@@ -309,7 +309,7 @@ pub fn sidebar(state: &State, k: &Kit, narrow: bool) -> El {
                     .child(
                         IconButton::new(&ic::DATABASE)
                             .variant(IconButtonVariant::GhostMuted)
-                            .control_size(ControlSize::Small)
+                            .control_size(ControlSize::Regular)
                             .label("Backup & restore")
                             .help("Backup & restore (local file or WebDAV)")
                             .on_press(|s: &mut State| s.open_backup_dialog())
@@ -319,7 +319,7 @@ pub fn sidebar(state: &State, k: &Kit, narrow: bool) -> El {
                     .child(
                         IconButton::new(&ic::KEYBOARD)
                             .variant(IconButtonVariant::GhostMuted)
-                            .control_size(ControlSize::Small)
+                            .control_size(ControlSize::Regular)
                             .label(t("nav.shortcuts"))
                             .help(t("settings.open_shortcuts"))
                             .on_press(|s: &mut State| s.open_shortcuts())
@@ -329,7 +329,7 @@ pub fn sidebar(state: &State, k: &Kit, narrow: bool) -> El {
                     .child(
                         IconButton::new(&ic::REFRESH)
                             .variant(IconButtonVariant::GhostMuted)
-                            .control_size(ControlSize::Small)
+                            .control_size(ControlSize::Regular)
                             .label(t("nav.updates"))
                             .help(t("settings.open_updates"))
                             .on_press(|s: &mut State| s.open_updates())
@@ -339,7 +339,7 @@ pub fn sidebar(state: &State, k: &Kit, narrow: bool) -> El {
                     .child(
                         IconButton::new(if dark { &ic::SUN } else { &ic::MOON })
                             .variant(IconButtonVariant::GhostMuted)
-                            .control_size(ControlSize::Small)
+                            .control_size(ControlSize::Regular)
                             .label(if dark {
                                 "Switch to light theme"
                             } else {
