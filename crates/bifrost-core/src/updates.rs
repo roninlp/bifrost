@@ -1,22 +1,22 @@
 //! Non-blocking-friendly (blocking functions intended for worker threads) update checks for the
 //! app and proxy cores, plus safe download/verify/install helpers.
 //!
-//! All network access is explicit (only called from an Update / Check action) and every feed
-//! URL is configurable in [`crate::model::UpdateSettings`]. Errors never include query strings
-//! or credentials from URLs.
-
-use std::fs::{self, File, OpenOptions};
+//! AppImage self-updates only use the official GitHub feed. Core installs are explicit.
+use ring::digest::{self, SHA256};
+use std::fs::{self, File};
+use std::io::{self, Seek};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
+use tempfile::NamedTempFile;
 
 use serde::{Deserialize, Serialize};
 
 use crate::engine::CoreKind;
 use crate::model::UpdateSettings;
 
-pub const MAX_RELEASE_BODY_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_RELEASE_BODY_BYTES: usize = 6 * 1024 * 1024;
 pub const DEFAULT_ASSET_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,7 +174,10 @@ pub fn parse_release_object(value: &serde_json::Value) -> Result<ReleaseInfo, St
             .get("prerelease")
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
-        draft: value.get("draft").and_then(|v| v.as_bool()).unwrap_or(false),
+        draft: value
+            .get("draft")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
         assets,
     })
 }
@@ -211,7 +214,9 @@ pub fn parse_release_feed(body: &str, include_prerelease: bool) -> Result<Releas
                 return Err("latest release is a draft".to_string());
             }
             if rel.prerelease && !include_prerelease {
-                return Err("latest release is a pre-release (enable pre-releases to use it)".to_string());
+                return Err(
+                    "latest release is a pre-release (enable pre-releases to use it)".to_string(),
+                );
             }
             Ok(rel)
         }
@@ -223,17 +228,20 @@ pub fn parse_release_feed(body: &str, include_prerelease: bool) -> Result<Releas
 /// pre-releases, so requesting pre-releases switches to `/releases?per_page=10`.
 pub fn feed_url(url: &str, include_prerelease: bool) -> String {
     let trimmed = url.trim();
-    if include_prerelease
-        && let Some(base) = trimmed.strip_suffix("/releases/latest")
-    {
+    if include_prerelease && let Some(base) = trimmed.strip_suffix("/releases/latest") {
         return format!("{base}/releases?per_page=10");
     }
     trimmed.to_string()
 }
 
-fn client(timeout: Duration, proxy_url: Option<&str>) -> Result<reqwest::blocking::Client, String> {
+fn client(
+    timeout: Duration,
+    proxy_url: Option<&str>,
+    https_only: bool,
+) -> Result<reqwest::blocking::Client, String> {
     let mut builder = reqwest::blocking::Client::builder()
         .timeout(timeout)
+        .https_only(https_only)
         .redirect(reqwest::redirect::Policy::limited(5))
         .user_agent(format!("Bifrost/{}", app_version()));
     if let Some(proxy) = proxy_url.map(str::trim).filter(|p| !p.is_empty()) {
@@ -242,7 +250,8 @@ fn client(timeout: Duration, proxy_url: Option<&str>) -> Result<reqwest::blockin
         } else {
             format!("http://{proxy}")
         };
-        let proxy = reqwest::Proxy::all(&p).map_err(|e| format!("invalid proxy: {e}"))?;
+        let proxy =
+            reqwest::Proxy::all(&p).map_err(|e| format!("invalid proxy: {}", short_err(e)))?;
         builder = builder.proxy(proxy);
     } else {
         builder = builder.no_proxy();
@@ -270,7 +279,11 @@ pub fn fetch_release(
     }
     validate_http_url(raw)?;
     let target = feed_url(raw, include_prerelease);
-    let c = client(Duration::from_secs(12), proxy_url)?;
+    let c = client(
+        Duration::from_secs(12),
+        proxy_url,
+        target.starts_with("https://"),
+    )?;
     let resp = c.get(&target).send().map_err(|e| {
         if e.is_timeout() {
             "update check timed out".to_string()
@@ -296,6 +309,11 @@ pub fn fetch_release(
 /// Compare two version strings (`1.2.10` > `1.2.9`, leading `v` ignored, build metadata ignored,
 /// pre-releases sort before the matching release).
 pub fn is_newer_version(candidate: &str, current: &str) -> bool {
+    let version = |v: &str| semver::Version::parse(v.trim().trim_start_matches(['v', 'V']));
+    if let (Ok(a), Ok(b)) = (version(candidate), version(current)) {
+        return a.cmp_precedence(&b).is_gt();
+    }
+    // Some cores use non-SemVer, dotted versions.
     fn parse(v: &str) -> (Vec<u64>, Option<String>) {
         let core = v.trim().trim_start_matches(['v', 'V']);
         let mut parts = core.splitn(2, '+');
@@ -330,6 +348,19 @@ pub fn is_newer_version(candidate: &str, current: &str) -> bool {
     }
 }
 
+pub(crate) fn update_proxy<'a>(
+    settings: &UpdateSettings,
+    proxy: Option<&'a str>,
+) -> Result<Option<&'a str>, String> {
+    if !settings.use_proxy {
+        return Ok(None);
+    }
+    proxy
+        .filter(|p| !p.trim().is_empty())
+        .map(Some)
+        .ok_or_else(|| "Connect to the local proxy first or turn off proxy updates.".into())
+}
+
 /// Check the app release feed against the compiled version.
 pub fn check_app_update(
     settings: &UpdateSettings,
@@ -342,7 +373,7 @@ pub fn check_app_update(
     let release = fetch_release(
         url,
         settings.include_prerelease,
-        if settings.use_proxy { proxy_url } else { None },
+        update_proxy(settings, proxy_url)?,
     )?;
     let current = app_version().to_string();
     let newer = is_newer_version(&release.version, &current);
@@ -387,7 +418,8 @@ pub fn release_asset_for_core(
         .iter()
         .filter(|a| {
             let n = a.name.to_ascii_lowercase();
-            if n.ends_with(".sha256")
+            if n.ends_with(".dgst")
+                || n.ends_with(".sha256")
                 || n.ends_with(".sha512")
                 || n.ends_with(".sig")
                 || n.ends_with(".asc")
@@ -396,7 +428,11 @@ pub fn release_asset_for_core(
             {
                 return false;
             }
-            if !os_any.iter().any(|t| n.contains(&format!("-{t}-")) || n.contains(&format!("-{t}.")) || n.starts_with(&format!("{t}-"))) {
+            if !os_any.iter().any(|t| {
+                n.contains(&format!("-{t}-"))
+                    || n.contains(&format!("-{t}."))
+                    || n.starts_with(&format!("{t}-"))
+            }) {
                 return false;
             }
             match kind {
@@ -408,22 +444,34 @@ pub fn release_asset_for_core(
                     _ => false,
                 },
                 CoreKind::Xray => match arch {
-                    "x86_64" => (n.contains("-64.") || n.contains("-64-") || n.ends_with("-64")) && !n.contains("arm"),
+                    "x86_64" => {
+                        (n.contains("-64.") || n.contains("-64-") || n.ends_with("-64"))
+                            && !n.contains("arm")
+                    }
                     "aarch64" => n.contains("arm64-v8a") || n.contains("arm64"),
-                    "x86" => (n.contains("-32.") || n.contains("-32-") || n.ends_with("-32")) && !n.contains("arm"),
+                    "x86" => {
+                        (n.contains("-32.") || n.contains("-32-") || n.ends_with("-32"))
+                            && !n.contains("arm")
+                    }
                     "arm" => n.contains("arm32") || n.contains("armv7"),
                     _ => false,
                 },
             }
         })
         .collect();
-    // Prefer archives over bare binaries (both are accepted by prepare_core_binary).
+    // Prefer portable builds over libc- or CPU-specific variants.
     candidates.sort_by_key(|a| {
         let n = a.name.to_ascii_lowercase();
-        if n.ends_with(".tar.gz") || n.ends_with(".tgz") || n.ends_with(".zip") {
+        if n.ends_with("-amd64.tar.gz")
+            || n.ends_with("-arm64.tar.gz")
+            || n.ends_with("-amd64.zip")
+            || n.ends_with("-arm64.zip")
+        {
             0
-        } else {
+        } else if n.ends_with(".tar.gz") || n.ends_with(".tgz") || n.ends_with(".zip") {
             1
+        } else {
+            2
         }
     });
     candidates.first().map(|a| (*a).clone())
@@ -443,14 +491,27 @@ pub fn check_core_update(
     let release = fetch_release(
         url,
         settings.include_prerelease,
-        if settings.use_proxy { proxy_url } else { None },
+        update_proxy(settings, proxy_url)?,
     )?;
     let asset = release_asset_for_core(
         kind,
         &release.assets,
         std::env::consts::OS,
         std::env::consts::ARCH,
-    );
+    )
+    .filter(|asset| {
+        let repo = match kind {
+            CoreKind::SingBox => "SagerNet/sing-box",
+            CoreKind::Xray => "XTLS/Xray-core",
+        };
+        url == core_update_url(&UpdateSettings::default(), kind)
+            && expected_digest(asset).is_ok()
+            && asset.browser_download_url
+                == format!(
+                    "https://github.com/{repo}/releases/download/{}/{}",
+                    release.tag_name, asset.name
+                )
+    });
     let newer = match current_version {
         Some(cur) => is_newer_version(&release.version, cur),
         None => true,
@@ -468,392 +529,414 @@ pub fn check_core_update(
 }
 
 // ---------------------------------------------------------------------------
-// Minimal SHA-256 (FIPS 180-4) for optional digest checks without extra dependencies.
-
-const K: [u32; 64] = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-    0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-    0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-    0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-    0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-    0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-    0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-    0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-    0xc67178f2,
-];
-
-struct Sha256 {
-    state: [u32; 8],
-    buf: [u8; 64],
-    buf_len: usize,
-    total: u64,
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut result = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        write!(result, "{b:02x}").unwrap();
+    }
+    result
 }
 
-impl Sha256 {
-    fn new() -> Self {
-        Self {
-            state: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
-                0x1f83d9ab, 0x5be0cd19,
-            ],
-            buf: [0u8; 64],
-            buf_len: 0,
-            total: 0,
-        }
-    }
-
-    fn compress(&mut self, block: &[u8; 64]) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                block[i * 4],
-                block[i * 4 + 1],
-                block[i * 4 + 2],
-                block[i * 4 + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-        self.state[0] = self.state[0].wrapping_add(a);
-        self.state[1] = self.state[1].wrapping_add(b);
-        self.state[2] = self.state[2].wrapping_add(c);
-        self.state[3] = self.state[3].wrapping_add(d);
-        self.state[4] = self.state[4].wrapping_add(e);
-        self.state[5] = self.state[5].wrapping_add(f);
-        self.state[6] = self.state[6].wrapping_add(g);
-        self.state[7] = self.state[7].wrapping_add(h);
-    }
-
-    fn update(&mut self, mut data: &[u8]) {
-        self.total = self.total.wrapping_add(data.len() as u64);
-        if self.buf_len > 0 {
-            let need = 64 - self.buf_len;
-            let take = need.min(data.len());
-            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
-            self.buf_len += take;
-            data = &data[take..];
-            if self.buf_len == 64 {
-                let block = self.buf;
-                self.compress(&block);
-                self.buf_len = 0;
-            }
-        }
-        while data.len() >= 64 {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&data[..64]);
-            self.compress(&block);
-            data = &data[64..];
-        }
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
-        }
-    }
-
-    fn finalize(mut self) -> [u8; 32] {
-        let bit_len = self.total.wrapping_mul(8);
-        let mut pad = vec![0x80u8];
-        let rem = (self.buf_len + 1) % 64;
-        let zeros = if rem <= 56 { 56 - rem } else { 120 - rem };
-        pad.extend(std::iter::repeat_n(0u8, zeros));
-        pad.extend_from_slice(&bit_len.to_be_bytes());
-        let total = self.total;
-        self.update(&pad);
-        self.total = total;
-        let mut out = [0u8; 32];
-        for (i, word) in self.state.iter().enumerate() {
-            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-        }
-        out
-    }
-}
-
-/// Lowercase hex SHA-256 of bytes.
 pub fn sha256_hex(data: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(data);
-    let out = h.finalize();
-    let mut s = String::with_capacity(64);
-    for b in out {
-        s.push_str(&format!("{b:02x}"));
-    }
-    s
+    hex(digest::digest(&SHA256, data).as_ref())
 }
 
 fn safe_asset_name(name: &str) -> Result<String, String> {
     let trimmed = name.trim();
     if trimmed.is_empty()
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._+".contains(&b))
         || trimmed == "."
-        || trimmed == ".."
         || trimmed.contains("..")
-        || trimmed.chars().any(char::is_control)
     {
         return Err("unsafe asset file name".to_string());
     }
     Ok(trimmed.to_string())
 }
 
-/// Download a core release asset into `updates_dir` (created if missing), verifying an optional
-/// `sha256:` digest from the release metadata. Blocking: run on a worker thread.
-#[allow(clippy::too_many_arguments)]
+pub(crate) fn expected_digest(asset: &ReleaseAsset) -> Result<String, String> {
+    asset
+        .digest
+        .as_deref()
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| "Release has no valid SHA-256 digest. Installation blocked.".into())
+}
+
+fn copy_checked(
+    mut reader: impl Read,
+    mut writer: impl Write,
+    limit: u64,
+) -> Result<(u64, String), String> {
+    let mut hash = digest::Context::new(&SHA256);
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|_| "Could not read the complete asset")?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > limit {
+            return Err("Asset exceeds size limit".into());
+        }
+        hash.update(&buf[..n]);
+        writer
+            .write_all(&buf[..n])
+            .map_err(|e| format!("Could not write asset: {e}"))?;
+    }
+    if total == 0 {
+        return Err("Asset is empty".into());
+    }
+    Ok((total, hex(hash.finish().as_ref())))
+}
+
+#[derive(Default, Debug)]
+pub struct Transfer {
+    bytes: std::sync::atomic::AtomicU64,
+    size: std::sync::atomic::AtomicU64,
+    cancel: std::sync::atomic::AtomicBool,
+}
+
+impl Transfer {
+    pub fn cancel(&self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(std::sync::atomic::Ordering::Acquire)
+    }
+    pub fn progress(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.bytes.load(Relaxed), self.size.load(Relaxed))
+    }
+}
+struct Metered<'a, R>(R, &'a Transfer);
+impl<R: Read> Read for Metered<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.1.cancelled() {
+            return Err(io::Error::other("Cancelled"));
+        }
+        let n = self.0.read(buf)?;
+        self.1
+            .bytes
+            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn download_verified(
+    asset: &ReleaseAsset,
+    proxy: Option<&str>,
+    dir: &Path,
+    limit: u64,
+) -> Result<NamedTempFile, String> {
+    download_tracked(asset, proxy, dir, limit, &Transfer::default())
+}
+
+pub(crate) fn download_tracked(
+    asset: &ReleaseAsset,
+    proxy: Option<&str>,
+    dir: &Path,
+    limit: u64,
+    progress: &Transfer,
+) -> Result<NamedTempFile, String> {
+    progress
+        .size
+        .store(asset.size, std::sync::atomic::Ordering::Relaxed);
+    if progress.cancelled() {
+        return Err("Download cancelled".into());
+    }
+    let url = url::Url::parse(&asset.browser_download_url).map_err(|_| "Invalid asset URL")?;
+    let secure = url.scheme() == "https";
+    if !secure && !(cfg!(test) && url.host_str() == Some("127.0.0.1") && url.scheme() == "http") {
+        return Err("Executable downloads require HTTPS".into());
+    }
+    expected_digest(asset)?;
+    if asset.size > limit {
+        return Err("Asset exceeds size limit".into());
+    }
+    let response = client(Duration::from_secs(120), proxy, secure)?
+        .get(url)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .map_err(short_err)?;
+    let result = stage_verified(Metered(response, progress), asset, dir, limit);
+    if progress.cancelled() {
+        return Err("Download cancelled".into());
+    }
+    result
+}
+
+pub(crate) fn stage_verified(
+    reader: impl Read,
+    asset: &ReleaseAsset,
+    dir: &Path,
+    limit: u64,
+) -> Result<NamedTempFile, String> {
+    let expected = expected_digest(asset)?;
+    let mut file = NamedTempFile::new_in(dir)
+        .map_err(|e| format!("Cannot stage update in {}: {e}", dir.display()))?;
+    let (size, digest) = copy_checked(reader, &mut file, limit)?;
+    if digest != expected {
+        return Err("Asset checksum mismatch".into());
+    }
+    if asset.size != 0 && asset.size != size {
+        return Err("Asset size mismatch".into());
+    }
+    file.as_file_mut().rewind().map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
 pub fn download_core_asset(
     asset: &ReleaseAsset,
     proxy_url: Option<&str>,
     updates_dir: &Path,
     max_bytes: u64,
 ) -> Result<DownloadedCore, String> {
-    validate_http_url(&asset.browser_download_url)?;
+    download_core_tracked(
+        asset,
+        proxy_url,
+        updates_dir,
+        max_bytes,
+        &Transfer::default(),
+    )
+}
+
+pub fn download_core_tracked(
+    asset: &ReleaseAsset,
+    proxy_url: Option<&str>,
+    updates_dir: &Path,
+    max_bytes: u64,
+    progress: &Transfer,
+) -> Result<DownloadedCore, String> {
     let asset_name = safe_asset_name(&asset.name)?;
-    fs::create_dir_all(updates_dir).map_err(|e| format!("could not create updates folder: {e}"))?;
+    fs::create_dir_all(updates_dir).map_err(|e| format!("Could not create updates folder: {e}"))?;
+    let file = download_tracked(asset, proxy_url, updates_dir, max_bytes, progress)?;
     let dest = updates_dir.join(&asset_name);
-    let part = updates_dir.join(format!("{asset_name}.part"));
-    let mut resp = client(Duration::from_secs(60), proxy_url)?
-        .get(asset.browser_download_url.trim())
-        .send()
-        .map_err(|e| {
-            if e.is_timeout() {
-                "download timed out".to_string()
-            } else {
-                format!("download failed: {}", short_err(e))
-            }
-        })?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(format!("download failed: HTTP {}", status.as_u16()));
-    }
-    let expected = asset
-        .digest
-        .as_deref()
-        .map(|d| d.trim().to_ascii_lowercase())
-        .and_then(|d| d.strip_prefix("sha256:").map(str::to_string));
-    let mut file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&part)
-        .map_err(|e| format!("could not write download: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&part, fs::Permissions::from_mode(0o600));
-    }
-    let mut buf = [0u8; 64 * 1024];
-    let mut total = 0u64;
-    loop {
-        let n = resp
-            .read(&mut buf)
-            .map_err(|e| format!("download interrupted: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        total = total.saturating_add(n as u64);
-        if total > max_bytes {
-            let _ = fs::remove_file(&part);
-            return Err(format!(
-                "download exceeds {} MB limit",
-                max_bytes / (1024 * 1024)
-            ));
-        }
-        file.write_all(&buf[..n])
-            .map_err(|e| format!("could not write download: {e}"))?;
-    }
-    file.flush().ok();
-    drop(file);
-    if total == 0 {
-        let _ = fs::remove_file(&part);
-        return Err("downloaded file is empty".to_string());
-    }
-    let digest = sha256_file(&part)?;
-    if let Some(expected) = expected
-        && expected != digest
-    {
-        let _ = fs::remove_file(&part);
-        return Err("checksum mismatch for downloaded asset".to_string());
-    }
-    fs::rename(&part, &dest).map_err(|e| format!("could not finalize download: {e}"))?;
+    let bytes = file.as_file().metadata().map_err(|e| e.to_string())?.len();
+    file.persist(&dest)
+        .map_err(|e| format!("Could not finalize download: {e}"))?;
     Ok(DownloadedCore {
         path: dest,
         asset_name,
-        bytes: total,
-        sha256: digest,
+        bytes,
+        sha256: expected_digest(asset)?,
     })
 }
 
-fn sha256_file(path: &Path) -> Result<String, String> {
-    let mut f = File::open(path).map_err(|e| format!("could not read download: {e}"))?;
-    let mut h = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = f.read(&mut buf).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
-    }
-    let out = h.finalize();
-    let mut s = String::with_capacity(64);
-    for b in out {
-        s.push_str(&format!("{b:02x}"));
-    }
-    Ok(s)
-}
-
-/// Extract the core binary from a downloaded archive (`.tar.gz`/`.tgz`/`.zip` via system
-/// `tar`/`unzip`) or accept a bare binary. Returns the path to the extracted executable.
-pub fn prepare_core_binary(downloaded: &Path, kind: CoreKind, work_dir: &Path) -> Result<PathBuf, String> {
-    if !downloaded.is_file() {
-        return Err("downloaded file not found".to_string());
-    }
-    fs::create_dir_all(work_dir).map_err(|e| format!("could not create extract folder: {e}"))?;
-    let lower = downloaded
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let archive = lower.ends_with(".tar.gz") || lower.ends_with(".tgz") || lower.ends_with(".zip");
-    if !archive {
-        let dest = work_dir.join(binary_name(kind));
-        fs::copy(downloaded, &dest).map_err(|e| format!("could not copy binary: {e}"))?;
-        return Ok(dest);
-    }
-    if lower.ends_with(".zip") {
-        let status = Command::new("unzip")
-            .arg("-o")
-            .arg("-q")
-            .arg(downloaded)
-            .arg("-d")
-            .arg(work_dir)
-            .status()
-            .map_err(|e| format!("could not run unzip: {e}"))?;
-        if !status.success() {
-            return Err("unzip failed to extract the core archive".to_string());
-        }
-    } else {
-        let status = Command::new("tar")
-            .arg("-xzf")
-            .arg(downloaded)
-            .arg("-C")
-            .arg(work_dir)
-            .status()
-            .map_err(|e| format!("could not run tar: {e}"))?;
-        if !status.success() {
-            return Err("tar failed to extract the core archive".to_string());
-        }
-    }
-    let wanted = [
-        binary_name(kind).to_string(),
-        format!("{}.exe", binary_name(kind)),
-    ];
-    find_file_named(work_dir, &wanted)
-        .ok_or_else(|| format!("{} binary not found in archive", kind.label()))
-}
-
-fn binary_name(kind: CoreKind) -> &'static str {
+pub fn binary_name(kind: CoreKind) -> &'static str {
     match kind {
+        CoreKind::SingBox if cfg!(windows) => "sing-box.exe",
+        CoreKind::Xray if cfg!(windows) => "xray.exe",
         CoreKind::SingBox => "sing-box",
         CoreKind::Xray => "xray",
     }
 }
 
-fn find_file_named(dir: &Path, wanted: &[String]) -> Option<PathBuf> {
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(cur) = stack.pop() {
-        let entries = fs::read_dir(&cur).ok()?;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if let Some(name) = path.file_name().and_then(|n| n.to_str())
-                && wanted.iter().any(|w| w.eq_ignore_ascii_case(name))
+// Only fixed filenames may reach the filesystem. Do not unpack paths or links
+// from the archive, or search old extraction directories for executables.
+fn extract_core(mut file: File, name: &str, kind: CoreKind, dir: &Path) -> Result<PathBuf, String> {
+    let executable = binary_name(kind);
+    let allowed = match kind {
+        CoreKind::SingBox => &[executable, "libcronet.so", "libcronet.dylib", "cronet.dll"][..],
+        CoreKind::Xray => &[executable, "geoip.dat", "geosite.dat"][..],
+    };
+    let mut remaining = DEFAULT_ASSET_MAX_BYTES;
+    let mut found = false;
+    let mut extract = |path: &Path, reader: &mut dyn Read| -> Result<(), String> {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return Ok(());
+        };
+        let Some(&filename) = allowed.iter().find(|f| f.eq_ignore_ascii_case(name)) else {
+            return Ok(());
+        };
+        let mut output = NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+        let (size, _) = copy_checked(reader, &mut output, remaining)?;
+        remaining -= size;
+        if filename == executable {
+            found = true;
+            #[cfg(unix)]
             {
-                return Some(path);
+                use std::os::unix::fs::PermissionsExt;
+                output
+                    .as_file()
+                    .set_permissions(fs::Permissions::from_mode(0o700))
+                    .map_err(|e| e.to_string())?;
             }
         }
+        output.as_file().sync_all().map_err(|e| e.to_string())?;
+        output
+            .persist_noclobber(dir.join(filename))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    };
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".zip") {
+        let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+        for i in 0..archive.len() {
+            let mut item = archive.by_index(i).map_err(|e| e.to_string())?;
+            if item.is_file()
+                && !item.is_symlink()
+                && let Some(path) = item.enclosed_name()
+            {
+                extract(&path, &mut item)?;
+            }
+        }
+    } else if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        let err = |e: io::Error| format!("Cannot read core archive: {e}");
+        let decoder = flate2::read::GzDecoder::new(file).take(2 * DEFAULT_ASSET_MAX_BYTES);
+        let mut archive = tar::Archive::new(decoder);
+        for item in archive.entries().map_err(err)? {
+            let mut item = item.map_err(err)?;
+            if item.header().entry_type().is_file() {
+                let path = item.path().map_err(err)?.into_owned();
+                if path.components().all(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::Normal(_) | std::path::Component::CurDir
+                    )
+                }) {
+                    extract(&path, &mut item)?;
+                }
+            }
+        }
+    } else {
+        extract(Path::new(executable), &mut file)?;
     }
-    None
+    if !found {
+        return Err(format!("{executable} not found in archive"));
+    }
+    Ok(dir.join(executable))
 }
 
-/// Explicitly install a prepared binary over `target_path` (atomic rename, executable bit on
-/// Unix, previous binary backed up to `<target>.bak`). Never called automatically by updates.
-pub fn install_core_binary(prepared: &Path, target_path: &Path) -> Result<(), String> {
-    if !prepared.is_file() {
-        return Err("prepared binary not found".to_string());
-    }
-    let meta = fs::metadata(prepared).map_err(|e| format!("could not read binary: {e}"))?;
-    if meta.len() == 0 {
-        return Err("prepared binary is empty".to_string());
-    }
-    if target_path.is_dir() {
-        return Err("target path is a directory".to_string());
-    }
-    let parent = target_path
+pub fn prepare_core_binary(
+    downloaded: &Path,
+    kind: CoreKind,
+    work_dir: &Path,
+) -> Result<PathBuf, String> {
+    fs::create_dir_all(work_dir).map_err(|e| e.to_string())?;
+    let input = File::open(downloaded).map_err(|e| e.to_string())?;
+    let name = downloaded
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("Missing asset name")?;
+    extract_core(input, name, kind, work_dir)
+}
+
+/// Reverify the bytes actually extracted, even when Download and Install are minutes apart.
+/// Publish a fresh directory only after all required writes succeed. Existing versions stay usable.
+pub fn install_downloaded_core(
+    download: &DownloadedCore,
+    kind: CoreKind,
+    bin_dir: &Path,
+) -> Result<PathBuf, String> {
+    fs::create_dir_all(bin_dir).map_err(|e| e.to_string())?;
+    let asset = ReleaseAsset {
+        size: download.bytes,
+        digest: Some(format!("sha256:{}", download.sha256)),
+        ..ReleaseAsset::default()
+    };
+    let input = stage_verified(
+        File::open(&download.path).map_err(|e| e.to_string())?,
+        &asset,
+        bin_dir,
+        DEFAULT_ASSET_MAX_BYTES,
+    )?;
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("{}-", kind.label()))
+        .tempdir_in(bin_dir)
+        .map_err(|e| e.to_string())?;
+    let path = extract_core(
+        input.reopen().map_err(|e| e.to_string())?,
+        &download.asset_name,
+        kind,
+        dir.path(),
+    )?;
+    let path = path.canonicalize().map_err(|e| e.to_string())?;
+    let _ = dir.keep();
+    Ok(path)
+}
+
+pub fn install_core_binary(prepared: &Path, target: &Path) -> Result<(), String> {
+    let dir = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(|e| format!("could not create core folder: {e}"))?;
-    let tmp = parent.join(format!(
-        ".{}.new",
-        target_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("core")
-    ));
-    fs::copy(prepared, &tmp).map_err(|e| format!("could not stage binary: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("could not mark binary executable: {e}"))?;
-    }
-    if target_path.exists() {
-        let backup = target_path.with_extension("bak");
-        let _ = fs::copy(target_path, &backup);
-    }
-    fs::rename(&tmp, target_path).map_err(|e| format!("could not replace binary: {e}"))?;
-    Ok(())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let mut staged = NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+    copy_checked(
+        File::open(prepared).map_err(|e| e.to_string())?,
+        &mut staged,
+        DEFAULT_ASSET_MAX_BYTES,
+    )?;
+    replace_binary(staged, target, 0o700)
+}
+
+pub(crate) fn replace_binary(
+    staged: NamedTempFile,
+    target: &Path,
+    _mode: u32,
+) -> Result<(), String> {
+    let install = || -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            staged
+                .as_file()
+                .set_permissions(fs::Permissions::from_mode(_mode))?;
+        }
+        staged.as_file().sync_all()?;
+        let dir = staged.path().parent().unwrap();
+        if target.try_exists()? {
+            if !target.symlink_metadata()?.is_file() {
+                return Err(io::Error::other("Expected a regular executable"));
+            }
+            let mut backup = NamedTempFile::new_in(dir)?;
+            let mut old = File::open(target)?;
+            io::copy(&mut old, &mut backup)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                backup
+                    .as_file()
+                    .set_permissions(fs::Permissions::from_mode(_mode))?;
+            }
+            backup.as_file().sync_all()?;
+            backup.persist(target.with_added_extension("bak"))?;
+        }
+        staged.persist(target)?;
+        Ok(())
+    };
+    install().map_err(|e| format!("Could not replace {}: {e}", target.display()))
 }
 
 /// Version line from a core's `version` command output.
 pub fn parse_core_version_output(kind: CoreKind, text: &str) -> Result<String, String> {
-    let first = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let first = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
     if first.is_empty() {
         return Err(format!("{} did not report a version", kind.label()));
     }
     for token in first.split_whitespace() {
-        let cleaned = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-' && c != '+');
+        let cleaned = token
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-' && c != '+');
         if cleaned.chars().any(|c| c.is_ascii_digit())
             && cleaned.chars().any(|c| c == '.')
-            && cleaned.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+            && cleaned
+                .chars()
+                .next()
+                .map(|c| c.is_ascii_digit())
+                .unwrap_or(false)
         {
             return Ok(cleaned.trim_end_matches('.').to_string());
         }
@@ -861,24 +944,47 @@ pub fn parse_core_version_output(kind: CoreKind, text: &str) -> Result<String, S
     Err(format!("could not parse {} version output", kind.label()))
 }
 
-/// Run `<core> version` and parse the version string.
+/// Bound both execution time and captured output when inspecting a selected binary.
+pub(crate) fn run_probe(bin: &Path, args: &[&str]) -> Result<String, String> {
+    use std::{process::Stdio, thread, time::Instant};
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Cannot run {}: {e}", bin.display()))?;
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            if !status.success() {
+                return Err(format!(
+                    "{} rejected the {} probe ({status})",
+                    bin.display(),
+                    args[0]
+                ));
+            }
+            let mut out = String::new();
+            child
+                .stdout
+                .take()
+                .unwrap()
+                .take(16384)
+                .read_to_string(&mut out)
+                .map_err(|e| e.to_string())?;
+            return Ok(out);
+        }
+        if start.elapsed() > Duration::from_secs(8) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("The proxy core did not respond within eight seconds".into());
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 pub fn core_version(kind: CoreKind, bin: &Path) -> Result<String, String> {
-    if !bin.is_file() {
-        return Err(format!("{} binary not found", kind.label()));
-    }
-    let output = Command::new(bin)
-        .arg("version")
-        .output()
-        .map_err(|e| format!("failed to run {}: {}", kind.label(), e))?;
-    let text = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    if !output.status.success() && text.trim().is_empty() {
-        return Err(format!("{} version exited with {}", kind.label(), output.status));
-    }
-    parse_core_version_output(kind, &text)
+    parse_core_version_output(kind, &run_probe(bin, &["version"])?)
 }
 
 /// Default folder for downloaded core assets under the config directory.
@@ -915,13 +1021,19 @@ mod tests {
         assert_eq!(rel.tag_name, "v1.4.2");
         assert_eq!(rel.version, "1.4.2");
         assert_eq!(rel.assets.len(), 3);
-        assert_eq!(rel.assets[0].digest.as_deref(), Some("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        assert_eq!(
+            rel.assets[0].digest.as_deref(),
+            Some("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
         let list = r#"[
             {"tag_name":"v2.0.0-beta.1","prerelease":true,"assets":[]},
             {"tag_name":"v1.5.0","prerelease":false,"assets":[]}
         ]"#;
         assert_eq!(parse_release_feed(list, false).unwrap().version, "1.5.0");
-        assert_eq!(parse_release_feed(list, true).unwrap().version, "2.0.0-beta.1");
+        assert_eq!(
+            parse_release_feed(list, true).unwrap().version,
+            "2.0.0-beta.1"
+        );
         assert!(parse_release_feed("{}", false).is_err());
         assert!(parse_release_feed("[]", false).is_err());
         assert!(parse_release_feed("not json", false).is_err());
@@ -931,6 +1043,7 @@ mod tests {
 
     #[test]
     fn version_comparison_and_feed_url() {
+        assert!(is_newer_version("1.2.3-beta.10", "1.2.3-beta.2"));
         assert!(is_newer_version("1.2.10", "1.2.9"));
         assert!(!is_newer_version("1.2.9", "1.2.10"));
         assert!(!is_newer_version("v1.2.0", "1.2.0"));
@@ -945,34 +1058,87 @@ mod tests {
             feed_url("https://api.github.com/repos/a/b/releases/latest", false),
             "https://api.github.com/repos/a/b/releases/latest"
         );
-        assert_eq!(feed_url("https://feed.example/releases/latest", true), "https://feed.example/releases?per_page=10");
+        assert_eq!(
+            feed_url("https://feed.example/releases/latest", true),
+            "https://feed.example/releases?per_page=10"
+        );
     }
 
     #[test]
     fn asset_selection_per_core_and_platform() {
         let rel = parse_release_feed(release_json(), false).unwrap();
-        let linux = release_asset_for_core(CoreKind::SingBox, &rel.assets, "linux", "x86_64").unwrap();
+        let linux =
+            release_asset_for_core(CoreKind::SingBox, &rel.assets, "linux", "x86_64").unwrap();
         assert!(linux.name.ends_with("linux-amd64.tar.gz"));
-        let win = release_asset_for_core(CoreKind::SingBox, &rel.assets, "windows", "x86_64").unwrap();
+        let win =
+            release_asset_for_core(CoreKind::SingBox, &rel.assets, "windows", "x86_64").unwrap();
         assert!(win.name.ends_with("windows-amd64.zip"));
-        assert!(release_asset_for_core(CoreKind::SingBox, &rel.assets, "macos", "aarch64").is_none());
+        assert!(
+            release_asset_for_core(CoreKind::SingBox, &rel.assets, "macos", "aarch64").is_none()
+        );
 
         let xray = vec![
-            ReleaseAsset { name: "Xray-linux-64.zip".into(), browser_download_url: "https://example.test/x1".into(), size: 1, digest: None },
-            ReleaseAsset { name: "Xray-linux-arm64-v8a.zip".into(), browser_download_url: "https://example.test/x2".into(), size: 1, digest: None },
-            ReleaseAsset { name: "Xray-windows-64.zip".into(), browser_download_url: "https://example.test/x3".into(), size: 1, digest: None },
-            ReleaseAsset { name: "Xray-macos-arm64-v8a.zip".into(), browser_download_url: "https://example.test/x4".into(), size: 1, digest: None },
+            ReleaseAsset {
+                name: "Xray-linux-64.zip".into(),
+                browser_download_url: "https://example.test/x1".into(),
+                size: 1,
+                digest: None,
+            },
+            ReleaseAsset {
+                name: "Xray-linux-arm64-v8a.zip".into(),
+                browser_download_url: "https://example.test/x2".into(),
+                size: 1,
+                digest: None,
+            },
+            ReleaseAsset {
+                name: "Xray-windows-64.zip".into(),
+                browser_download_url: "https://example.test/x3".into(),
+                size: 1,
+                digest: None,
+            },
+            ReleaseAsset {
+                name: "Xray-macos-arm64-v8a.zip".into(),
+                browser_download_url: "https://example.test/x4".into(),
+                size: 1,
+                digest: None,
+            },
         ];
-        assert_eq!(release_asset_for_core(CoreKind::Xray, &xray, "linux", "x86_64").unwrap().name, "Xray-linux-64.zip");
-        assert_eq!(release_asset_for_core(CoreKind::Xray, &xray, "linux", "aarch64").unwrap().name, "Xray-linux-arm64-v8a.zip");
-        assert_eq!(release_asset_for_core(CoreKind::Xray, &xray, "windows", "x86_64").unwrap().name, "Xray-windows-64.zip");
-        assert_eq!(release_asset_for_core(CoreKind::Xray, &xray, "macos", "aarch64").unwrap().name, "Xray-macos-arm64-v8a.zip");
+        assert_eq!(
+            release_asset_for_core(CoreKind::Xray, &xray, "linux", "x86_64")
+                .unwrap()
+                .name,
+            "Xray-linux-64.zip"
+        );
+        assert_eq!(
+            release_asset_for_core(CoreKind::Xray, &xray, "linux", "aarch64")
+                .unwrap()
+                .name,
+            "Xray-linux-arm64-v8a.zip"
+        );
+        assert_eq!(
+            release_asset_for_core(CoreKind::Xray, &xray, "windows", "x86_64")
+                .unwrap()
+                .name,
+            "Xray-windows-64.zip"
+        );
+        assert_eq!(
+            release_asset_for_core(CoreKind::Xray, &xray, "macos", "aarch64")
+                .unwrap()
+                .name,
+            "Xray-macos-arm64-v8a.zip"
+        );
     }
 
     #[test]
     fn sha256_known_vectors() {
-        assert_eq!(sha256_hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
-        assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
         assert_eq!(
             sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
@@ -982,11 +1148,19 @@ mod tests {
     #[test]
     fn version_output_parsing() {
         assert_eq!(
-            parse_core_version_output(CoreKind::SingBox, "sing-box version 1.13.19\n\nEnvironment: go1.25").unwrap(),
+            parse_core_version_output(
+                CoreKind::SingBox,
+                "sing-box version 1.13.19\n\nEnvironment: go1.25"
+            )
+            .unwrap(),
             "1.13.19"
         );
         assert_eq!(
-            parse_core_version_output(CoreKind::Xray, "Xray 26.7.28 (Xray, Penetrates Everything.) Custom (go1.25.1)").unwrap(),
+            parse_core_version_output(
+                CoreKind::Xray,
+                "Xray 26.7.28 (Xray, Penetrates Everything.) Custom (go1.25.1)"
+            )
+            .unwrap(),
             "26.7.28"
         );
         assert!(parse_core_version_output(CoreKind::Xray, "").is_err());
@@ -1007,6 +1181,84 @@ mod tests {
             }
         });
         (format!("http://{addr}/feed"), handle)
+    }
+
+    #[test]
+    fn cancelled_transfer_never_publishes_partial_assets() {
+        let transfer = Transfer::default();
+        let mut reader = Metered(&b"abcdefgh"[..], &transfer);
+        let mut block = [0; 4];
+        reader.read_exact(&mut block).unwrap();
+        assert_eq!(transfer.progress().0, 4);
+        transfer.cancel();
+        assert!(reader.read_exact(&mut block).is_err());
+    }
+
+    #[test]
+    fn proxy_only_updates_do_not_fall_back_to_direct() {
+        let prefs = UpdateSettings {
+            use_proxy: true,
+            ..Default::default()
+        };
+        assert!(
+            check_app_update(&prefs, None)
+                .unwrap_err()
+                .contains("proxy")
+        );
+        assert!(
+            check_core_update(&prefs, CoreKind::Xray, None, None)
+                .unwrap_err()
+                .contains("proxy")
+        );
+    }
+
+    #[test]
+    fn install_rechecks_download_and_ignores_archive_links() {
+        use zip::write::SimpleFileOptions;
+        let dir = tempfile::tempdir().unwrap();
+        let kind = CoreKind::Xray;
+        let exe = binary_name(kind);
+        let bin = dir.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        fs::write(bin.join(exe), b"previous").unwrap();
+        let path = dir.path().join("release.zip");
+        let archive = |link: bool| {
+            let mut writer = zip::ZipWriter::new(File::create(&path).unwrap());
+            let opts = SimpleFileOptions::default();
+            if link {
+                writer.add_symlink(exe, "../untrusted", opts).unwrap();
+            } else {
+                writer.start_file(format!("folder/{exe}"), opts).unwrap();
+                writer.write_all(b"new").unwrap();
+            }
+            writer.start_file("../geosite.dat", opts).unwrap();
+            writer.write_all(b"invalid").unwrap();
+            writer.start_file("folder/geoip.dat", opts).unwrap();
+            writer.write_all(b"data").unwrap();
+            writer.finish().unwrap();
+            let bytes = fs::read(&path).unwrap();
+            DownloadedCore {
+                path: path.clone(),
+                asset_name: "release.zip".into(),
+                sha256: sha256_hex(&bytes),
+                bytes: bytes.len() as u64,
+            }
+        };
+        assert!(install_downloaded_core(&archive(true), kind, &bin).is_err());
+        let download = archive(false);
+        let new = install_downloaded_core(&download, kind, &bin).unwrap();
+        assert_eq!(fs::read(&new).unwrap(), b"new");
+        assert_eq!(fs::read(new.with_file_name("geoip.dat")).unwrap(), b"data");
+        assert!(!new.with_file_name("geosite.dat").exists());
+        assert!(!bin.join("geosite.dat").exists());
+        fs::write(path, b"tampered").unwrap();
+        assert!(
+            install_downloaded_core(&download, kind, &bin)
+                .unwrap_err()
+                .contains("checksum")
+        );
+        assert_eq!(fs::read(bin.join(exe)).unwrap(), b"previous");
+        assert_eq!(fs::read_dir(bin).unwrap().count(), 2);
     }
 
     #[test]
@@ -1082,7 +1334,10 @@ mod tests {
         fs::write(&target, b"old-binary").unwrap();
         install_core_binary(&prepared, &target).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"new-binary");
-        assert_eq!(fs::read(target.with_extension("bak")).unwrap(), b"old-binary");
+        assert_eq!(
+            fs::read(target.with_extension("bak")).unwrap(),
+            b"old-binary"
+        );
         // Bare binary prepare copies into work dir.
         let work = dir.join("work");
         let prepared2 = prepare_core_binary(&got.path, CoreKind::SingBox, &work).unwrap();

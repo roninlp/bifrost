@@ -1,13 +1,13 @@
 //! Persistence for `PersistedState` with atomic writes and private permissions.
 
 use crate::model::PersistedState;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 
 const STATE_FILE: &str = "state.json";
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Resolve the config directory:
 /// `$BIFROST_CONFIG_DIR` else `$XDG_CONFIG_HOME/bifrost` else `~/.config/bifrost`.
@@ -52,6 +52,10 @@ pub fn load_state(dir: &Path) -> PersistedState {
         Ok(b) => b,
         Err(_) => return PersistedState::default(),
     };
+    let protected = bytes.starts_with(b"BIFROST-");
+    let Ok(bytes) = crate::vault::decode_state(bytes) else {
+        return PersistedState::default();
+    };
     match serde_json::from_slice::<PersistedState>(&bytes) {
         Ok(mut state) => {
             if state.version == 0 {
@@ -60,7 +64,9 @@ pub fn load_state(dir: &Path) -> PersistedState {
             state
         }
         Err(_) => {
-            backup_corrupt(dir, &path);
+            if !protected {
+                backup_corrupt(dir, &path);
+            }
             PersistedState::default()
         }
     }
@@ -84,25 +90,21 @@ pub fn save_state(dir: &Path, state: &PersistedState) -> io::Result<()> {
     let mut bytes = serde_json::to_vec_pretty(state).map_err(io::Error::other)?;
     bytes.push(b'\n');
 
-    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(".{STATE_FILE}.tmp.{}.{n}", std::process::id()));
-    let result = (|| -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)?;
-        set_private_file(&tmp);
-        file.write_all(&bytes)?;
-        let _ = file.sync_all();
-        drop(file);
-        fs::rename(&tmp, state_path(dir))?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
+    crate::vault::save(&state_path(dir), &bytes)
+}
+
+/// A fresh, private file avoids following stale symlinks or exposing partial credentials.
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -113,15 +115,6 @@ fn set_private_dir(dir: &Path) {
 
 #[cfg(not(unix))]
 fn set_private_dir(_dir: &Path) {}
-
-#[cfg(unix)]
-fn set_private_file(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-}
-
-#[cfg(not(unix))]
-fn set_private_file(_path: &Path) {}
 
 #[cfg(test)]
 mod tests {
@@ -296,4 +289,15 @@ mod tests {
         assert_eq!(state.subscriptions[0].kind, crate::model::SubKind::Remote);
         let _ = fs::remove_dir_all(&dir);
     }
+}
+
+/// Unlock before creating a backend so a locked keyring cannot open an empty session.
+pub fn unlock(dir: &Path) -> Result<(), String> {
+    if crate::vault::protected(dir) {
+        let bytes =
+            crate::vault::decode_state(fs::read(state_path(dir)).map_err(|e| e.to_string())?)?;
+        serde_json::from_slice::<PersistedState>(&bytes)
+            .map_err(|_| "The protected state is invalid")?;
+    }
+    Ok(())
 }

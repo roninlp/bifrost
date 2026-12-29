@@ -15,11 +15,68 @@ Tagged releases are built by GitHub Actions (`.github/workflows/release.yml`):
   `--appimage-extract-and-run` on systems without it)
 - **Windows x64** — `bifrost-windows-x86_64.zip` (portable; unzip and run `bifrost.exe`)
 
-Both platforms still need a proxy core — sing-box 1.13+ and/or Xray 26+ — see
-[Quick start](#quick-start). The AppImage embeds everything else, including the UI, fonts and
-the OpenCode theme.
+You can import, organize and edit profiles without installing either proxy core.
+When a connection needs a missing core, choose **Find release → Download → Install** or
+point Settings at an existing executable. Xray with the route-only TUN front end needs
+both cores. See [Quick start](#quick-start) for detection order.
 
-Build the same packages locally:
+### Updating the AppImage
+
+Keep the AppImage in a writable folder. Open **Updates & cores** from the sidebar,
+enable **Update this AppImage on startup** and save. This is off by default. You can
+also check and install a release manually. Proxy-only mode waits for a connection
+before the automatic startup check. The running app stays open during installation.
+
+Bifrost stages a newer official release, verifies GitHub's SHA-256 digest and checks
+the Rune Ed25519 signature in `latest.json` against its built-in public key. Quit
+completely (including the tray) and reopen the same file. The old launcher checks
+the signed version, sequence, size, hash and AppImage header again, saves a `.bak`
+and atomically replaces the executable. If the new app exits before Rune reports
+ready or takes longer than 45 seconds, the launcher restores the original. A
+failed release sequence is skipped on subsequent attempts. For manual recovery,
+quit and move the `.bak` file back over the AppImage. Rollback covers the executable
+only. Custom feeds support version checks only. Automatic updates never install
+proxy cores or the system helper.
+
+### Linux TUN helper
+
+For **TUN & system → TUN helper**, install polkit, iproute2 and a system-managed
+sing-box at `/usr/bin/sing-box`. Download the matching `bifrost-tun-linux-x86_64`
+from this project's release. Have an administrator install it with the following
+command after verifying the download.
+
+```sh
+sudo install -D -o root -g root -m 0755 bifrost-tun-linux-x86_64 /usr/libexec/bifrost-tun
+```
+
+Both executable paths must be root-owned with no symlinks or group/other write
+access. Run Bifrost as your normal user. Choose a free interface name starting
+with `bifrost`, a mixed port above 1023 and disable the platform HTTP proxy bridge.
+The helper uses polkit authorization and runs a separate system sing-box that
+forwards to the local proxy. Imported profiles and downloaded cores run as your
+user. In DNS hijack mode the helper forwards DNS to 1.1.1.1 over TCP via the proxy.
+Automatic gateway DNS needs resolvectl. Closing the control pipe ends the session.
+
+### Protecting saved data
+
+In **Backup & restore**, choose **Encrypt saved data with system keyring** to
+protect profiles, subscriptions and settings in `state.json`. This is opt-in. The
+local encryption key uses Windows Credential Manager, macOS Keychain or Linux
+Secret Service (install libsecret's `/usr/bin/secret-tool` and unlock the keyring).
+Generated runtime configs and ordinary exports can still contain readable secrets.
+
+Make a portable backup before moving computers or resetting the keyring. Enter a
+password of at least 12 characters in the backup dialog before saving locally or
+uploading to WebDAV. Use the same password when validating or restoring. Password
+backups use AES-256-GCM and PBKDF2-HMAC-SHA256. An empty field creates a plaintext
+backup even when local encryption is on. Keep the password separately. A lost
+backup password or local key cannot be recovered by Bifrost.
+
+### Building packages
+
+Build the packages locally. For the smallest AppImage, the release workflow wraps
+`appimagetool` to use 1 MiB SquashFS blocks and zstd level 19. A local build with the
+tool's defaults can be slightly larger.
 
 ```sh
 # once: the Rune bundler CLI
@@ -68,10 +125,10 @@ the app icon is `crates/bifrost/assets/icon.{svg,png,ico}`.
 - **Backup & restore** — Settings (or the sidebar database button) opens **Backup & restore**:
   save/validate local backup files containing profiles, subscriptions, settings and policy
   groups (versioned envelope, 0600 files) and restore with confirmation using safe Merge
-  (default, additive, keeps current settings) or Replace (overwrites state, stops the core).
-  Remote backup/restore uses **WebDAV** (URL, username, password, directory stored in local
-  settings; connection test via MKCOL + probe PUT/DELETE; PUT/GET of `bifrost-backup.json` with
-  a 20 s timeout and background worker; credentials never logged). Settings → Data also has
+  (default, additive, keeps current settings) or Replace (stops the core, keeps local core
+  paths, proxy script path, update preferences and WebDAV account). Remote backups omit the WebDAV account.
+  Use an HTTPS WebDAV endpoint without redirects. HTTP is allowed on loopback only.
+  Settings → Data also has
   **Open folder** for the config directory and **Reset configuration…** with confirmation.
 - **Protocols**
   - Sing-box pool: VLESS (Reality, XTLS-Vision, TLS, WS, gRPC, HTTPUpgrade, HTTP), VMess,
@@ -169,7 +226,7 @@ the app icon is `crates/bifrost/assets/icon.{svg,png,ico}`.
   **Xray route-only (legacy protect)** launches a companion sing-box TUN front-end that
   forwards into the local mixed/Xray inbound. The same window controls start on boot (Linux
   autostart desktop file, macOS LaunchAgent, Windows Run key), restart with elevated
-  privileges (pkexec / UAC / osascript), Windows UWP loopback exemption, the system tray icon
+  privileges on Windows and macOS (UAC / osascript), Windows UWP loopback exemption, the system tray icon
   (hide to tray on close, auto-hide on startup, macOS Dock visibility, tray menu with show /
   connect / server switcher / system-proxy and TUN toggles / quit) and single-instance
   behaviour.
@@ -198,13 +255,15 @@ the app icon is `crates/bifrost/assets/icon.{svg,png,ico}`.
   for routing/DNS/logs/live views/help and `Ctrl+Alt+B` show window. Optional OS-global
   registration uses Rune's global shortcut API (show window, connect toggle, cycle server,
   multi-test, system proxy/TUN); headless sessions report unavailable.
-- **Updates & cores** — Settings/Updates dialog shows app and detected core versions, checks
-  configurable GitHub release feeds for Bifrost, sing-box and Xray (empty URL disables,
-  pre-release channel and local-proxy option), downloads matching platform assets to
-  `<config>/updates` with size cap and SHA-256 verification (pure-Rust digest) and installs only
-  on explicit **Install…** with `.bak` backup; extraction uses system `tar`/`unzip` or accepts
-  bare binaries. Geo/rule-set updates reuse the existing Routing geo update and show the last
-  update time. All checks are optional, background worker based and fail cleanly offline.
+- **Updates & cores** — Check configurable feeds for Bifrost, sing-box and Xray.
+  Official core archives are staged in `<config>/updates` and checked against the GitHub
+  SHA-256 digest at download and again on install. Extraction runs in-process and only
+  writes expected files, including geo data or the Naive library when present. Each install
+  gets its own directory under `<config>/bin`. Downloads show progress and can be
+  cancelled. The manager checks the version and tests a generated configuration before
+  switching. Select a previous managed version to roll back, remove inactive versions
+  or browse for an existing executable. Custom feeds are under Advanced. [AppImage updates](#updating-the-appimage)
+  have separate controls.
 - **Themes** — System / Light / Dark with the OpenCode design tokens
   (`rune-theme-opencode`): Inter + IBM Plex Mono, ember mark, hairline borders, semantic dots
   only where they mean something.
@@ -226,7 +285,7 @@ the app icon is `crates/bifrost/assets/icon.{svg,png,ico}`.
 Requirements:
 
 - Rust 1.99.1 (pinned in `rust-toolchain.toml`; rustup installs it automatically).
-- A proxy core — **sing-box 1.13+** and/or **Xray 26+**. Bifrost looks for them, in order, at:
+- To connect, install **sing-box 1.13+** and/or **Xray 26+**. Bifrost looks for them, in order, at:
   Settings → Proxy cores path → `BIFROST_SING_BOX` / `BIFROST_XRAY` → `PATH`
   (`sing-box`, `sing_box`, `xray`) → v2rayN's tool folders
   (`~/.local/share/v2rayN/bin/sing_box/sing-box`, `~/.local/share/v2rayN/bin/xray/xray`) →
@@ -237,7 +296,7 @@ Requirements:
 ```sh
 cargo run -p bifrost                 # debug build (first build compiles Rune: a few minutes)
 cargo build --release -p bifrost     # optimized binary at target/release/bifrost
-# headless scenes / snapshots in a release build need: --features tooling
+# headless scenes / snapshots require --features tooling
 ```
 
 Then:
@@ -288,8 +347,9 @@ in-app shortcuts on with global shortcuts off, Clash API refresh intervals 1000 
 / 3000 ms (proxy groups) sorted by host with no mixin, update feeds pointing at the GitHub
 release API (no automatic checks).
 
-Credentials from subscriptions are stored only in your local `state.json` and handed to your
-local core; nothing else is uploaded. The v2rayN import opens `guiNDB.db` read-only and never
+Treat `state.json`, generated core configs, exports and backups as sensitive. They may
+contain plaintext credentials. WebDAV uploads include profile and subscription secrets.
+Only configure servers and subscription conversion services you trust. The v2rayN import opens `guiNDB.db` read-only and never
 modifies it.
 
 ## Architecture
@@ -316,6 +376,7 @@ crates/
     store.rs         atomic state file (0600)
     engine.rs        core discovery, sing-box pool + Clash API (/connections records, /proxies groups, close/switch, log tail), Xray single, TUN front-end, TCP/real/speed/UDP tests
     hotkeys.rs       shortcut action table, accelerator parser/matcher, conflict/sanitize helpers
+    appimage.rs      Linux x86_64 AppImage detection, release selection and self-update
     updates.rs       GitHub release feed parsing, version compare, asset selection, download/SHA-256 verify, extract/install, core version parsing
     backend.rs       thread-safe snapshot + command facade used by the UI (delays, speed/UDP results, auto workflow, logs, Clash views)
     system_proxy.rs  GNOME/KDE/macOS/Windows system-proxy command planners + apply
@@ -360,10 +421,10 @@ speed/UDP probe isolation is verified with local sing-box configs/temp cleanup.
 Headless scenes use deterministic synthetic data (never your config):
 
 ```sh
-# debug build includes --scene / --snap / --tree / --script
-BIFROST_CONFIG_DIR=/tmp/bf-demo cargo run -p bifrost -- \
+# Enable Rune tooling for --scene / --snap / --tree / --script
+BIFROST_CONFIG_DIR=/tmp/bf-demo cargo run -p bifrost --features tooling -- \
   --scene demo --theme dark --size 1220x800 --scale 2 --snap /tmp/bifrost-dark.png --settle
-cargo run -p bifrost -- --list-scenes
+cargo run -p bifrost --features tooling -- --list-scenes
 ```
 
 Scenes: `demo`, `demo-empty`, `demo-subs`, `demo-dialog-sub`, `demo-edit-sub`,
@@ -371,7 +432,7 @@ Scenes: `demo`, `demo-empty`, `demo-subs`, `demo-dialog-sub`, `demo-edit-sub`,
 `demo-rename`, `demo-confirm-delete`, `demo-disconnected`, `demo-testing`, `demo-error`,
 `demo-failed`, `demo-toasts`, `demo-share`, `demo-export`, `demo-backup`,
 `demo-confirm-reset`, `demo-logs`, `demo-core-log`, `demo-clash`, `demo-clash-proxies`,
-`demo-clash-mixin`, `demo-clash-unavailable`, `demo-shortcuts`, `demo-updates`,
+`demo-clash-mixin`, `demo-clash-unavailable`, `demo-shortcuts`, `demo-updates`, `demo-core-setup`,
 `demo-settings-zh`. Render them light with `--theme light`.
 
 ## Known limitations
@@ -428,14 +489,14 @@ Scenes: `demo`, `demo-empty`, `demo-subs`, `demo-dialog-sub`, `demo-edit-sub`,
   session here (Wayland's portal / X11 grabs may reject or conflict). Global registration is
   opt-in and currently covers show window, connect toggle, cycle server, multi-test, system
   proxy and TUN.
-- Updates: default feed URLs are GitHub API endpoints and the app repository may be private or
-  absent; checks are optional and report clean errors offline. Downloads verify the release
-  `sha256:` digest when present and extract official `.tar.gz`/`.zip` archives via system
-  `tar`/`unzip` (Windows without those tools needs a bare binary asset). Installing never
-  happens automatically; the previous binary is backed up to `<target>.bak`. Geo/rule-set
-  downloads still use direct HTTP (3.3). Mock-server tests cover feed parsing, asset selection,
-  checksum verification/failure, download/install and backup; no live GitHub request is made in
-  default tests.
+- The release workflow pins checksums for appimagetool and its type 2 runtime. If either
+  upstream continuous build changes, review the new release before updating the checksum.
+  Default updater tests use local files and mock HTTP servers.
+- Tag the exact workspace version as `vX.Y.Z`. The release job signs the Linux AppImage,
+  helper and Windows zip with Rune using the repository secret `BIFROST_SIGNING_SEED`.
+  Keep its recovery copy outside the checkout. The embedded trust anchor is
+  `crates/bifrost-core/release.pub`. Preserve the increasing Actions run number used
+  for the manifest sequence and ship any new trusted key before rotating the signer.
 - i18n covers key chrome strings (sidebar, Settings section headings, new 3.10 dialogs) in
   English and Simplified Chinese; the remaining UI text is English. Font family choices are the
   bundled Inter / IBM Plex Mono or the platform `system-ui` family.

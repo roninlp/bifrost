@@ -1620,11 +1620,11 @@ impl Default for TunSettings {
 
 impl TunSettings {
     pub fn native_singbox(&self) -> bool {
-        self.enabled && self.integration != "xray_route_only"
+        self.enabled && !self.route_only_frontend()
     }
 
     pub fn route_only_frontend(&self) -> bool {
-        self.enabled && self.integration == "xray_route_only"
+        self.enabled && matches!(self.integration.as_str(),"xray_route_only" | "linux_helper")
     }
 }
 

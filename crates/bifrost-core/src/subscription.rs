@@ -538,7 +538,20 @@ pub fn fetch_subscription_with_options(
     };
     let mut builder = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::limited(10));
+        .https_only(parsed.scheme() == "https")
+        .redirect(if extra_headers.is_empty() {
+            reqwest::redirect::Policy::limited(10)
+        } else {
+            // Provider-specific headers may contain secrets unknown to reqwest.
+            reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 10 || attempt.previous().first()
+                    .is_none_or(|url| url.origin() != attempt.url().origin()) {
+                    attempt.stop()
+                } else {
+                    attempt.follow()
+                }
+            })
+        });
     if let Some(proxy_url) = options
         .proxy_url
         .as_deref()
@@ -547,10 +560,10 @@ pub fn fetch_subscription_with_options(
     {
         // Disable environment/system proxies, then add the explicit local mixed proxy.
         builder = builder.no_proxy();
-        let proxy = reqwest::Proxy::all(proxy_url).map_err(SubError::Request)?;
+        let proxy = reqwest::Proxy::all(proxy_url).map_err(|e| SubError::Request(e.without_url()))?;
         builder = builder.proxy(proxy);
     }
-    let client = builder.build().map_err(SubError::Request)?;
+    let client = builder.build().map_err(|e| SubError::Request(e.without_url()))?;
 
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(
@@ -573,7 +586,7 @@ pub fn fetch_subscription_with_options(
         .get(parsed)
         .headers(headers)
         .send()
-        .map_err(SubError::Request)?;
+        .map_err(|e| SubError::Request(e.without_url()))?;
     let status = response.status();
     if !status.is_success() {
         return Err(SubError::HttpStatus(status.as_u16()));
@@ -588,8 +601,11 @@ pub fn fetch_subscription_with_options(
             )
         })
         .collect();
-    let bytes = response.bytes().map_err(SubError::Request)?;
+    use std::io::Read;
     const MAX_BODY: usize = 16 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    response.take(MAX_BODY as u64 + 1).read_to_end(&mut bytes)
+        .map_err(|_| SubError::UnsupportedFormat("Incomplete subscription response".into()))?;
     if bytes.len() > MAX_BODY {
         return Err(SubError::TooLarge(bytes.len()));
     }

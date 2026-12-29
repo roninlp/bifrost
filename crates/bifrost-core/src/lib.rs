@@ -2,10 +2,13 @@
 //! sing-box/Xray config generation, v2rayN import and persistence.
 //! No Rune dependency lives here so the core is testable on its own.
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod appimage;
 pub mod autostart;
 pub mod backup;
 pub mod backend;
 pub mod config;
+pub mod cores;
 pub mod dns;
 pub mod elevation;
 pub mod engine;
@@ -23,8 +26,11 @@ pub mod store;
 pub mod subscription;
 pub mod system_proxy;
 pub mod tun;
+#[cfg(target_os="linux")]
+pub mod tun_helper;
 pub mod tun_platform;
 pub mod updates;
+pub mod vault;
 pub mod v2rayn;
 pub mod v2rayn_uri;
 pub mod webdav;
@@ -158,4 +164,18 @@ pub fn base64_decode_text(text: &str) -> Result<String, String> {
         .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(trimmed.trim_end_matches('=').as_bytes()))
         .map_err(|e| format!("Invalid Base64: {e}"))?;
     String::from_utf8(bytes).map_err(|_| "Base64 payload is not valid UTF-8".to_string())
+}
+
+/// Stop reading at the limit even when a server omits or misstates Content-Length.
+fn bounded_body(reader: impl std::io::Read, max: usize) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    reader
+        .take(max as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "Failed to read response".to_string())?;
+    if bytes.len() > max {
+        return Err(format!("Response exceeds the {max} byte limit"));
+    }
+    Ok(bytes)
 }

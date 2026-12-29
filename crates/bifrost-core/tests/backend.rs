@@ -3113,6 +3113,9 @@ fn export_formats_backup_restore_webdav_settings_and_reset() {
 
     let mut replaced = bifrost_core::PersistedState::default();
     replaced.settings.mixed_port = 22345;
+    replaced.settings.xray_path = "/untrusted/program".into();
+    replaced.settings.system_proxy_settings.custom_script_path = "/untrusted/script".into();
+    replaced.settings.updates.auto_check = true;
     let replaced_json = serde_json::to_string(&replaced).unwrap();
     let summary = backend
         .restore_backup_text(&replaced_json, bifrost_core::RestoreMode::Replace)
@@ -3122,8 +3125,15 @@ fn export_formats_backup_restore_webdav_settings_and_reset() {
     assert!(backend.snapshot().profiles.is_empty());
     assert_eq!(
         backend.snapshot().settings.webdav.directory,
-        "bifrost_backup"
+        "custom/dir"
     );
+    assert_eq!(backend.snapshot().settings.webdav.password, "demo-secret");
+    assert_eq!(backend.snapshot().settings.xray_path, settings.xray_path);
+    assert_eq!(
+        backend.snapshot().settings.system_proxy_settings.custom_script_path,
+        settings.system_proxy_settings.custom_script_path
+    );
+    assert_eq!(backend.snapshot().settings.updates, settings.updates);
 
     // Invalid backups are rejected without changing state.
     assert!(backend.restore_backup_text("{}", bifrost_core::RestoreMode::Merge).is_err());

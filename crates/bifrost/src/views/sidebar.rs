@@ -274,7 +274,16 @@ pub fn sidebar(state: &State, k: &Kit, narrow: bool) -> El {
                     .w_full()
                     .gap(2.0)
                     .items_center()
-                    .child(
+                    .child(if narrow {
+                        IconButton::new(&ic::SETTINGS)
+                            .variant(IconButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .label(t("nav.settings"))
+                            .help(t("nav.settings"))
+                            .on_press(|s: &mut State| s.open_settings())
+                            .build(k)
+                            .key("open-settings")
+                    } else {
                         row()
                             .key("open-settings")
                             .role("button")
@@ -295,8 +304,8 @@ pub fn sidebar(state: &State, k: &Kit, narrow: bool) -> El {
                                 text(t("nav.settings"))
                                     .font(theme::sans(12.5, 440.0))
                                     .color(k.c.text_muted),
-                            ),
-                    )
+                            )
+                    })
                     .child(
                         IconButton::new(&ic::DATABASE)
                             .variant(IconButtonVariant::GhostMuted)

@@ -202,7 +202,14 @@ pub fn decode_image_bytes(bytes: &[u8]) -> Result<Vec<String>, String> {
             bytes.len()
         ));
     }
-    let img = image::load_from_memory(bytes).map_err(|e| format!("Unsupported image: {e}"))?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format().map_err(|e| format!("Unsupported image: {e}"))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    let img = reader.decode().map_err(|e| format!("Unsupported image: {e}"))?;
     let gray = img.to_luma8();
     let gray = limit_dimensions(gray);
     let found = decode_gray(gray);

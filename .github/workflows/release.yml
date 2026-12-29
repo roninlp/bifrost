@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -42,18 +42,71 @@ jobs:
       - name: Install rune CLI
         run: cargo install --locked --git https://github.com/anomalyco/rune --rev "$RUNE_REV" rune-cli
 
+      - name: Check release version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version=$(cargo metadata --locked --format-version 1 --no-deps | jq -r '.packages[] | select(.name == "bifrost") | .version')
+          test "$GITHUB_REF_NAME" = "v$version"
+
+      - name: Test workspace
+        run: cargo test --locked --workspace
+
+      - name: Test generated configurations and live engines with pinned cores
+        run: |
+          set -eu
+          engines="$RUNNER_TEMP/engine-tests"
+          mkdir -p "$engines"
+          cargo test --locked -p bifrost-core --lib --no-run --message-format=json > "$engines/build.json"
+          tests=$(jq -r 'select(.reason=="compiler-artifact" and .target.name=="bifrost_core" and .profile.test and .executable!=null)|.executable' "$engines/build.json")
+          cd "$engines"
+          while read -r sb sb_sha xr xr_sha; do
+            echo "Testing sing-box $sb and Xray $xr"
+            root="$engines/$sb/.local/share/v2rayN/bin"
+            mkdir -p "$root/sing_box" "$root/xray"
+            curl --retry 3 -fsSL "https://github.com/SagerNet/sing-box/releases/download/v$sb/sing-box-$sb-linux-amd64.tar.gz" -o sing-box.tar.gz
+            curl --retry 3 -fsSL "https://github.com/XTLS/Xray-core/releases/download/v$xr/Xray-linux-64.zip" -o xray.zip
+            echo "$sb_sha  sing-box.tar.gz" | sha256sum --check
+            echo "$xr_sha  xray.zip" | sha256sum --check
+            tar -xzf sing-box.tar.gz --strip-components=1 -C "$root/sing_box"
+            unzip -q xray.zip -d "$root/xray"
+            chmod +x "$root/xray/xray" "$root/sing_box/sing-box"
+            HOME="$engines/$sb" "$tests" config::tests:: engine::tests::live_ cores::tests::available tun_helper::tests:: --test-threads=2
+          done <<'VERSIONS'
+          1.13.21 24f9ef8e7234e13e71e74c3598a4164c5fe07b7b67ccc6e96cf68b54789f72cd 26.11.9 b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82
+          1.14.12 46c37c49897680f296d2af2b142ddc02fce6f9db139ffbf51b61389f6c22be2a 26.12.22 70d9c5eaee8950b117c1a00ee118ae1e65d3bfd4217c7447a4b37b0cb9d7d34e
+          VERSIONS
+
       - name: Install appimagetool
         run: |
           mkdir -p "$HOME/.local/bin"
-          curl -fsSL -o "$HOME/.local/bin/appimagetool" \
+          cd "$HOME/.local/bin"
+          # Both upstream continuous URLs are mutable. Review new digests before changing these.
+          curl -fsSL -o appimagetool.AppImage \
             https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
-          chmod +x "$HOME/.local/bin/appimagetool"
+          curl -fsSL -o runtime-x86_64 \
+            https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64
+          sha256sum --check <<'DIGESTS'
+          e8c1169c4af66c3184d7ee110713d4be04befe671fa358e2c1591ee840553b03  appimagetool.AppImage
+          617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46  runtime-x86_64
+          DIGESTS
+          cat > appimagetool <<'SCRIPT'
+          #!/bin/sh
+          exec "$HOME/.local/bin/appimagetool.AppImage" \
+            --runtime-file "$HOME/.local/bin/runtime-x86_64" \
+            --mksquashfs-opt=-b --mksquashfs-opt=1M \
+            --mksquashfs-opt=-Xcompression-level --mksquashfs-opt=19 "$@"
+          SCRIPT
+          chmod +x appimagetool.AppImage appimagetool
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Build AppImage
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
-        run: rune bundle --package bifrost --format appimage --out-dir dist
+        run: |
+          rune bundle --package bifrost --format appimage --out-dir dist
+          test -s dist/bifrost-linux-x86_64.AppImage
+          cargo build --locked --release -p bifrost-core --bin bifrost-tun
+          cp target/release/bifrost-tun dist/bifrost-tun-linux-x86_64
 
       - name: Show artifacts
         run: ls -lh dist
@@ -63,6 +116,7 @@ jobs:
           name: bifrost-linux-appimage
           path: |
             dist/*.AppImage
+            dist/bifrost-tun-linux-x86_64
             dist/*.bundle.json
           if-no-files-found: error
 
@@ -103,6 +157,8 @@ jobs:
 
   release:
     name: GitHub Release
+    permissions:
+      contents: write
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [linux-appimage, windows-zip]
     runs-on: ubuntu-latest
@@ -117,13 +173,42 @@ jobs:
           name: bifrost-windows-zip
           path: artifacts/windows
 
+      - name: Give Rune receipts distinct asset names
+        run: |
+          mv artifacts/linux/bifrost.bundle.json artifacts/linux/bifrost-linux-x86_64.bundle.json
+          mv artifacts/windows/bifrost.bundle.json artifacts/windows/bifrost-windows-x86_64.bundle.json
+
+      - name: Install pinned Rune manifest signer
+        run: |
+          cargo install --locked --git https://github.com/anomalyco/rune --rev "$RUNE_REV" \
+            rune-update --bin rune-update-sign --no-default-features --features manifest-sign
+
+      - name: Sign release targets
+        env:
+          BIFROST_SIGNING_SEED: ${{ secrets.BIFROST_SIGNING_SEED }}
+        run: |
+          set -eu
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
+          channel=stable
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then channel=beta; fi
+          rune-update-sign manifest --app bifrost --artifact desktop --channel "$channel" \
+            --version "${GITHUB_REF_NAME#v}" --sequence "$GITHUB_RUN_NUMBER" \
+            --key-env BIFROST_SIGNING_SEED \
+            --target "linux-x86_64=artifacts/linux/bifrost-linux-x86_64.AppImage@$base/bifrost-linux-x86_64.AppImage" \
+            --target "linux-x86_64-tun=artifacts/linux/bifrost-tun-linux-x86_64@$base/bifrost-tun-linux-x86_64" \
+            --target "windows-x86_64=artifacts/windows/bifrost-windows-x86_64.zip@$base/bifrost-windows-x86_64.zip" \
+            --out artifacts/latest.json
+
       - name: Publish release assets
         uses: softprops/action-gh-release@v2
         with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
+            artifacts/latest.json
             artifacts/linux/*.AppImage
+            artifacts/linux/bifrost-tun-linux-x86_64
             artifacts/linux/*.bundle.json
             artifacts/windows/*.zip
             artifacts/windows/*.bundle.json

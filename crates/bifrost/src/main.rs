@@ -20,10 +20,36 @@ use crate::state::{Dialog, State};
 fn main() {
     rune::set_app_id("dev.bifrost.app");
     let headless = rune::is_headless();
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let mut _appimage_session = None;
+    let mut update_warning = None::<String>;
     if !headless && !state::demo_scene_requested() {
-        let tray = bifrost_core::load_state(&bifrost_core::default_config_dir())
-            .settings
-            .tray;
+        let dir = bifrost_core::default_config_dir();
+        if let Err(e) = bifrost_core::store::unlock(&dir) {
+            eprintln!("Cannot unlock Bifrost data: {e}");
+            #[cfg(target_os = "linux")]
+            let _ = std::process::Command::new("/usr/bin/notify-send")
+                .args(["Bifrost could not unlock your data", &e])
+                .status();
+            std::process::exit(1);
+        }
+        let settings = bifrost_core::load_state(&dir).settings;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(image) = bifrost_core::appimage::AppImage::running() {
+            match image.activate_pending(&settings.updates) {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(error) => update_warning = Some(error),
+            }
+            // A second launch must not replace the image while the first window
+            // still owns the single-instance endpoint.
+            if let Ok(file) = std::fs::File::open(image.path())
+                && file.try_lock_shared().is_ok()
+            {
+                _appimage_session = Some(file);
+            }
+        }
+        let tray = settings.tray;
         if tray.single_instance && !rune::single_instance("dev.bifrost.app") {
             return;
         }
@@ -37,7 +63,12 @@ fn main() {
         scenes: scenes::SCENES,
         fonts: rune_theme_opencode::FONTS,
         families: rune_theme_opencode::FAMILIES,
-        ..AppSpec::new("Bifrost", state::initial_window_size(), State::new, views::view)
+        ..AppSpec::new(
+            "Bifrost",
+            state::initial_window_size(),
+            State::new,
+            views::view,
+        )
     })
     .on_quit(|state: &mut State, _tx: &mut Tx| state.shutdown())
     .on_close_request(|state: &mut State, _tx: &mut Tx| {
@@ -56,7 +87,18 @@ fn main() {
     handle.update(move |state: &mut State, _tx: &mut Tx| {
         state.attach_handle(attach.clone());
     });
-    app.run();
+    app.on_ready(move |_| {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        bifrost_core::appimage::acknowledge_launch();
+        let warning = update_warning.clone();
+        handle.update(move |state, _| {
+            if let Some(message) = &warning {
+                state.push_local_toast(bifrost_core::NoticeKind::Warning, message.clone());
+            }
+            state.schedule_appimage_update();
+        });
+    })
+    .run();
 }
 
 fn setup(state: &mut State, wake: rune::Waker) {

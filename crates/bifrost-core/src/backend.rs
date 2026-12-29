@@ -1660,7 +1660,7 @@ impl Inner {
             }
         });
         if restart {
-            self.connect(&id);
+            self.connect_inner(&id, false);
         }
         result
     }
@@ -1972,6 +1972,10 @@ impl Inner {
         crate::backup::encode_backup(&state)
     }
 
+    fn remote_backup_json(&self) -> Result<String, String> {
+        crate::backup::encode_backup(&crate::backup::redact_state_secrets(&self.backup_state()))
+    }
+
     fn backup_state(&self) -> PersistedState {
         lock(&self.state).persisted()
     }
@@ -2216,6 +2220,10 @@ impl Inner {
     // ---- engine ---------------------------------------------------------
 
     fn connect(self: &Arc<Self>, id: &str) {
+        self.connect_inner(id, true);
+    }
+
+    fn connect_inner(self: &Arc<Self>, id: &str, allow_pool_switch: bool) {
         let mut error_notice: Option<String> = None;
         let mut valid = false;
         self.update(true, |ctx| {
@@ -2236,6 +2244,12 @@ impl Inner {
                     return;
                 }
             };
+            if matches!(ctx.engine, EngineStatus::Running { .. })
+                && let Some(kind) = ctx.cores.missing_for(core, &ctx.settings)
+            {
+                error_notice = Some(format!("Set up {} before switching connections", kind.label()));
+                return;
+            }
             ctx.active_id = Some(id.to_string());
             ctx.selected_id = Some(id.to_string());
             ctx.engine = EngineStatus::Starting {
@@ -2256,7 +2270,7 @@ impl Inner {
         }
         let req = id.to_string();
         spawn_tracked(self, move |inner| {
-            run_connect(inner, req);
+            run_connect(inner, req, allow_pool_switch);
         });
     }
 
@@ -2276,7 +2290,7 @@ impl Inner {
     fn reconnect(self: &Arc<Self>) {
         let active = { lock(&self.state).active_id.clone() };
         if let Some(id) = active {
-            self.connect(&id);
+            self.connect_inner(&id, false);
         }
     }
 
@@ -2966,7 +2980,7 @@ impl Inner {
             }
             if engine_active && restart_changed {
                 if let Some(id) = active_id {
-                    inner.connect(&id);
+                    inner.connect_inner(&id, false);
                 }
                 return;
             }
@@ -3418,17 +3432,7 @@ impl Inner {
 
     fn export_full_config_to_file(&self, id: &str, path: &Path) -> Result<(), String> {
         let text = self.build_full_config(id)?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        std::fs::write(path, format!("{text}\n")).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-        }
+        crate::backup::write_private_file(path, &format!("{text}\n"))?;
         Ok(())
     }
 
@@ -3509,7 +3513,7 @@ impl Inner {
                         push_notice(
                             ctx,
                             NoticeKind::Error,
-                            format!("Rules download failed: {}", short(&e.to_string(), 120)),
+                            format!("Rules download failed: {}", short(&e.without_url().to_string(), 120)),
                         );
                     });
                     return;
@@ -3526,8 +3530,8 @@ impl Inner {
                 });
                 return;
             }
-            let text = match response.text() {
-                Ok(t) => t,
+            let text = match crate::bounded_body(response, 8 * 1024 * 1024) {
+                Ok(t) => String::from_utf8_lossy(&t).into_owned(),
                 Err(e) => {
                     inner.update(false, |ctx| {
                         push_notice(
@@ -3657,6 +3661,10 @@ impl Inner {
                 }
             }
             for (name, url) in wanted.into_iter().take(64) {
+                if !name.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.@!".contains(&c)) {
+                    errors.push("Invalid rule-set name".into());
+                    continue;
+                }
                 match download_to_file(&client, &url, &geo_dir.join(format!("{name}.srs"))) {
                     Ok(()) => fetched.push(format!("{name}.srs")),
                     Err(e) => errors.push(format!("{name}.srs: {e}")),
@@ -3671,9 +3679,7 @@ impl Inner {
             }
             let ok = !fetched.is_empty();
             if ok {
-                let mut settings = { lock(&inner.state).settings.clone() };
-                settings.routing.last_geo_update = Some(now_unix());
-                inner.update_settings(settings);
+                inner.update(true, |ctx| ctx.settings.routing.last_geo_update = Some(now_unix()));
             }
             inner.update(false, |ctx| {
                 if ok {
@@ -4051,6 +4057,12 @@ impl Backend {
     }
 
     /// Serialize the full persisted state as a versioned local backup JSON string.
+    pub fn protect_state(&self, enabled: bool) -> Result<(), String> {
+        let state = self.inner.backup_state();
+        let initial = serde_json::to_string(&state).map_err(|e|e.to_string())?;
+        crate::vault::set_protection(self.config_dir(), enabled, &initial)
+    }
+
     pub fn backup_json(&self) -> Result<String, String> {
         self.inner.backup_json()
     }
@@ -4099,9 +4111,14 @@ impl Backend {
         crate::webdav::check_connection(settings)
     }
 
-    /// Upload the current full backup JSON to WebDAV.
+    /// Serialize a backup without the WebDAV account used to upload it.
+    pub fn remote_backup_json(&self) -> Result<String, String> {
+        self.inner.remote_backup_json()
+    }
+
+    /// Upload the current backup JSON to WebDAV.
     pub fn webdav_backup(&self, settings: &WebDavSettings) -> Result<(), String> {
-        let text = self.inner.backup_json()?;
+        let text = self.remote_backup_json()?;
         crate::webdav::put_backup(settings, &text)
     }
 
@@ -4501,7 +4518,7 @@ fn fail_connect(inner: &Arc<Inner>, profile: &Profile, message: &str) {
     });
 }
 
-fn run_connect(inner: Arc<Inner>, id: String) {
+fn run_connect(inner: Arc<Inner>, id: String, allow_pool_switch: bool) {
     if inner.shutdown.load(Ordering::SeqCst) {
         return;
     }
@@ -4542,6 +4559,17 @@ fn run_connect(inner: Arc<Inner>, id: String) {
         (profile, core, sing_profiles, all_profiles, groups, settings)
     };
     let (profile, core, sing_profiles, all_profiles, groups, settings) = plan;
+    #[cfg(target_os="linux")]
+    let settings = {
+        let mut s=settings;
+        if s.tun.enabled && s.tun.integration=="linux_helper" && s.tun.auto_route && s.bind_interface.is_empty() {
+            match crate::tun_helper::uplink(){
+                Ok(name)=>s.bind_interface=name,
+                Err(e)=>{fail_connect(&inner,&profile,&e);return;}
+            }
+        }
+        s
+    };
     eng.set_log_to_file(settings.log.to_file);
 
     match core {
@@ -4598,7 +4626,7 @@ fn run_connect(inner: Arc<Inner>, id: String) {
                 return;
             }
             let mut started = false;
-            let can_switch = eng.current_kind() == Some(CoreKind::SingBox)
+            let can_switch = allow_pool_switch && eng.current_kind() == Some(CoreKind::SingBox)
                 && eng.is_pool()
                 && eng.mixed_port() == Some(settings.mixed_port)
                 && eng.api_port() == Some(settings.api_port)
@@ -4757,6 +4785,10 @@ fn ensure_tun_after_start(
     if !settings.tun.enabled {
         return Ok(());
     }
+    #[cfg(target_os="linux")]
+    if settings.tun.integration=="linux_helper" {
+        return eng.start_helper(settings,engine_callback(inner));
+    }
     if settings.tun.route_only_frontend() {
         let bin = match sing_box_bin {
             Some(b) => b.to_path_buf(),
@@ -4847,12 +4879,13 @@ fn spawn_stop_engine_worker(inner: &Arc<Inner>) {
             return;
         }
         let mut eng = lock(&inner.engine);
-        // Re-check under the engine lock: a connect worker that set active_id
-        // after our first check is blocked on the engine lock and will run
-        // after this stop, so stopping here is still correct.
+        // A newer connection could have completed while we waited for the lock.
+        if lock(&inner.state).active_id.is_some() {
+            return;
+        }
         eng.stop();
-        drop(eng);
         inner.clear_proxy_if_applied();
+        drop(eng);
         inner.update(false, |ctx| {
             if ctx.active_id.is_none() {
                 push_log(ctx, "Disconnected");
@@ -5377,22 +5410,13 @@ fn download_to_file(
     let response = client
         .get(url)
         .send()
-        .map_err(|e| short(&e.to_string(), 120))?;
+        .map_err(|e| short(&e.without_url().to_string(), 120))?;
     if !response.status().is_success() {
         return Err(format!("HTTP {}", response.status()));
     }
-    let bytes = response
-        .bytes()
-        .map_err(|e| short(&e.to_string(), 120))?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    std::fs::write(path, &bytes).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
+    let bytes = crate::bounded_body(response, 128 * 1024 * 1024)?;
+    if bytes.is_empty() { return Err("Empty geo file".into()); }
+    crate::store::write_private(path, &bytes).map_err(|e| e.to_string())?;
     Ok(())
 }
 

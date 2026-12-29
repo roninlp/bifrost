@@ -18,3 +18,17 @@ regex = { workspace = true }
 qrcodegen = { workspace = true }
 rqrr = { workspace = true }
 image = { workspace = true }
+ring = "0.17"
+semver = "1"
+tempfile = "3"
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+zeroize = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rune-update = { git = "https://github.com/anomalyco/rune", rev = "146052408d01d631e93a67dfcd00de40037fb40b", default-features = false, features = ["ed25519"] }
+libc = "0.2"
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+keyring = { version = "3", features = ["windows-native", "apple-native"] }

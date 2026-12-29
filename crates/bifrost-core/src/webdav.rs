@@ -77,6 +77,15 @@ pub fn validate_url(raw: &str) -> Result<url::Url, String> {
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
         return Err("WebDAV URL must be an http(s) URL with a host".to_string());
     }
+    let loopback = match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain("localhost")) => true,
+        _ => false,
+    };
+    if parsed.scheme() != "https" && !loopback {
+        return Err("WebDAV backups require HTTPS except on localhost".into());
+    }
     Ok(parsed)
 }
 
@@ -145,6 +154,7 @@ fn client() -> Result<Client, String> {
     Client::builder()
         .timeout(Duration::from_secs(20))
         .connect_timeout(Duration::from_secs(8))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| format!("WebDAV client error: {}", short_err(e)))
 }
@@ -278,13 +288,8 @@ pub fn get_backup(settings: &WebDavSettings) -> Result<String, String> {
             "Remote backup is too large ({len} bytes; limit {MAX_BACKUP_BYTES})"
         ));
     }
-    let bytes = resp
-        .bytes()
-        .map_err(|e| format!("WebDAV download failed: {}", short_err(e)))?;
-    if bytes.len() > MAX_BACKUP_BYTES {
-        return Err("Remote backup is too large".to_string());
-    }
-    String::from_utf8(bytes.to_vec()).map_err(|_| "Remote backup is not valid UTF-8".to_string())
+    let bytes = crate::bounded_body(resp, MAX_BACKUP_BYTES)?;
+    String::from_utf8(bytes).map_err(|_| "Remote backup is not valid UTF-8".to_string())
 }
 
 #[cfg(test)]
@@ -449,6 +454,8 @@ mod tests {
 
     #[test]
     fn validation_and_url_building() {
+        assert!(validate_url("http://dav.example.org/backup").is_err());
+        assert!(validate_url("http://127.0.0.1:8000/dav").is_ok());
         assert_eq!(normalize_directory("  /a/b/ ").unwrap(), "a/b");
         assert_eq!(normalize_directory("").unwrap(), DEFAULT_WEBDAV_DIR);
         assert!(normalize_directory("../escape").is_err());

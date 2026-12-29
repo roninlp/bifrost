@@ -22,7 +22,9 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
+#[cfg(test)]
+use std::io::Write;
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -50,6 +52,8 @@ impl CoreKind {
 
     fn binary_names(self) -> &'static [&'static str] {
         match self {
+            CoreKind::SingBox if cfg!(windows) => &["sing-box.exe", "sing_box.exe"],
+            CoreKind::Xray if cfg!(windows) => &["xray.exe"],
             CoreKind::SingBox => &["sing-box", "sing_box"],
             CoreKind::Xray => &["xray"],
         }
@@ -57,6 +61,8 @@ impl CoreKind {
 
     fn v2rayn_rel(self) -> &'static str {
         match self {
+            CoreKind::SingBox if cfg!(windows) => "sing_box/sing-box.exe",
+            CoreKind::Xray if cfg!(windows) => "xray/xray.exe",
             CoreKind::SingBox => "sing_box/sing-box",
             CoreKind::Xray => "xray/xray",
         }
@@ -119,6 +125,19 @@ pub enum EngineEvent {
 pub struct CoreAvailability {
     pub sing_box: Option<PathBuf>,
     pub xray: Option<PathBuf>,
+}
+
+impl CoreAvailability {
+    pub fn missing_for(&self, core: CoreKind, settings: &Settings) -> Option<CoreKind> {
+        if core == CoreKind::Xray && self.xray.is_none() {
+            return Some(CoreKind::Xray);
+        }
+        let needs_frontend = settings.tun.route_only_frontend() && settings.tun.integration != "linux_helper";
+        if self.sing_box.is_none() && (core == CoreKind::SingBox || needs_frontend) {
+            return Some(CoreKind::SingBox);
+        }
+        None
+    }
 }
 
 /// Result of starting a sing-box pool (or single) process.
@@ -340,23 +359,7 @@ fn unique_test_paths(run_dir: &Path, kind: &str) -> (PathBuf, PathBuf) {
     )
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut f = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    }
-    f.write_all(bytes)?;
-    f.flush()
-}
+use crate::store::write_private;
 
 fn port_free(port: u16) -> bool {
     if port == 0 {
@@ -370,17 +373,107 @@ fn tcp_open(port: u16) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
 }
 
-fn http_client(timeout: Duration) -> reqwest::blocking::Client {
+/// sing-box 1.13 implements address filtering on the route rule itself.
+/// Only adapt Bifrost-generated filters. Raw DNS and templates stay untouched.
+pub(crate) fn adapt_dns_for_core(config: &mut serde_json::Value, bin: &Path) {
+    let Some(rules) = config
+        .pointer_mut("/dns/rules")
+        .and_then(|v| v.as_array_mut())
+    else {
+        return;
+    };
+    let is_evaluation = |v: &serde_json::Value| {
+        v["action"] == "evaluate"
+            && v["tag"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("direct-response-"))
+    };
+    if !rules.iter().any(is_evaluation) {
+        return;
+    }
+    let Ok(version) = crate::updates::core_version(CoreKind::SingBox, bin) else {
+        return;
+    };
+    if !version.starts_with("1.13.") {
+        return;
+    }
+    let mut legacy = Vec::new();
+    let mut iter = std::mem::take(rules).into_iter().peekable();
+    while let Some(mut rule) = iter.next() {
+        if !is_evaluation(&rule) {
+            legacy.push(rule);
+            continue;
+        }
+        let tag = rule["tag"].take();
+        let fields = rule.as_object_mut().unwrap();
+        fields.remove("tag");
+        fields.remove("action");
+        while let Some(response) =
+            iter.next_if(|v| v["match_response"] == tag && v["action"] == "respond")
+        {
+            let mut route = rule.clone();
+            if let Some(cidrs) = response.get("ip_cidr") {
+                route["ip_cidr"] = cidrs.clone();
+            }
+            if let Some(sets) = response["rule_set"].as_array() {
+                let mut tags = route["rule_set"].as_array().cloned().unwrap_or_default();
+                tags.extend_from_slice(sets);
+                route["rule_set"] = json!(tags);
+            }
+            legacy.push(route);
+        }
+    }
+    *rules = legacy;
+}
+
+// A process-local key keeps the control API private even on multi-user hosts.
+// Per-port tokens prevent a transient probe from receiving the main controller's token.
+fn controller_token(port: u16) -> String {
+    use ring::{hmac, rand::SystemRandom};
+    static KEY: std::sync::OnceLock<hmac::Key> = std::sync::OnceLock::new();
+    let key = KEY.get_or_init(|| {
+        hmac::Key::generate(hmac::HMAC_SHA256, &SystemRandom::new())
+            .expect("OS randomness unavailable")
+    });
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(hmac::sign(key, &port.to_be_bytes()).as_ref())
+}
+
+fn secure_controller(config: &mut serde_json::Value, port: u16) -> Result<(), EngineError> {
+    let api = config
+        .pointer_mut("/experimental/clash_api")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or_else(|| {
+            EngineError::StartFailed("Pool configuration requires the Clash API".into())
+        })?;
+    api.insert(
+        "external_controller".into(),
+        json!(format!("127.0.0.1:{port}")),
+    );
+    api.insert("secret".into(), json!(controller_token(port)));
+    Ok(())
+}
+
+fn http_client(port: u16, timeout: Duration) -> Result<reqwest::blocking::Client, EngineError> {
+    use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+    let mut headers = HeaderMap::new();
+    let mut auth = HeaderValue::from_str(&format!("Bearer {}", controller_token(port))).unwrap();
+    auth.set_sensitive(true);
+    headers.insert(AUTHORIZATION, auth);
     reqwest::blocking::Client::builder()
         .no_proxy()
+        .default_headers(headers)
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .unwrap_or_else(|_| reqwest::blocking::Client::new())
+        .map_err(|e| EngineError::Http(e.to_string()))
 }
 
 fn api_ready(api_port: u16) -> bool {
-    let client = http_client(Duration::from_millis(200));
+    let Ok(client) = http_client(api_port, Duration::from_millis(200)) else {
+        return false;
+    };
     let url = format!("http://127.0.0.1:{api_port}/version");
     match client.get(&url).send() {
         Ok(resp) if resp.status().is_success() => true,
@@ -396,16 +489,7 @@ fn api_ready(api_port: u16) -> bool {
 }
 
 fn tail_of_file(path: &Path, lines: usize) -> String {
-    let mut content = String::new();
-    if let Ok(mut f) = File::open(path) {
-        let mut buf = Vec::new();
-        if f.read_to_end(&mut buf).is_ok() {
-            content = String::from_utf8_lossy(&buf).into_owned();
-        }
-    }
-    let all: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
-    let start = all.len().saturating_sub(lines);
-    let tail = all[start..].join("\n");
+    let tail = read_log_tail(path, lines, 64 * 1024).unwrap_or_default();
     if tail.is_empty() {
         "(no core log output)".to_string()
     } else {
@@ -438,7 +522,7 @@ pub fn read_log_tail(
             .map_err(|e| format!("could not read core log: {e}"))?;
     }
     let mut buf = Vec::new();
-    f.read_to_end(&mut buf)
+    f.take(limit).read_to_end(&mut buf)
         .map_err(|e| format!("could not read core log: {e}"))?;
     let mut text = String::from_utf8_lossy(&buf).into_owned();
     if start > 0
@@ -609,7 +693,7 @@ pub fn parse_connections_body(body: &str) -> Result<ConnectionTotals, EngineErro
 /// Clash API `GET /connections`, parsed into cumulative totals and connection
 /// records.
 pub fn read_connections(api_port: u16) -> Result<ConnectionTotals, EngineError> {
-    let client = http_client(Duration::from_millis(800));
+    let client = http_client(api_port, Duration::from_millis(800))?;
     let url = format!("http://127.0.0.1:{api_port}/connections");
     let resp = client
         .get(&url)
@@ -703,7 +787,7 @@ pub fn parse_proxies_body(body: &str) -> Result<Vec<ProxyGroup>, EngineError> {
 
 /// Clash API `GET /proxies`, parsed into proxy groups.
 pub fn read_proxies(api_port: u16) -> Result<Vec<ProxyGroup>, EngineError> {
-    let client = http_client(Duration::from_millis(800));
+    let client = http_client(api_port, Duration::from_millis(800))?;
     let url = format!("http://127.0.0.1:{api_port}/proxies");
     let resp = client
         .get(&url)
@@ -728,7 +812,7 @@ pub fn close_connection(api_port: u16, id: &str) -> Result<(), EngineError> {
         return Err(EngineError::Http("connection id is empty".to_string()));
     }
     let enc_id = utf8_percent_encode(id, NON_ALPHANUMERIC).to_string();
-    let client = http_client(Duration::from_secs(3));
+    let client = http_client(api_port, Duration::from_secs(3))?;
     let url = format!("http://127.0.0.1:{api_port}/connections/{enc_id}");
     let resp = client
         .delete(&url)
@@ -747,7 +831,7 @@ pub fn close_connection(api_port: u16, id: &str) -> Result<(), EngineError> {
 
 /// Close every active connection via Clash API `DELETE /connections`.
 pub fn close_all_connections(api_port: u16) -> Result<(), EngineError> {
-    let client = http_client(Duration::from_secs(3));
+    let client = http_client(api_port, Duration::from_secs(3))?;
     let url = format!("http://127.0.0.1:{api_port}/connections");
     let resp = client
         .delete(&url)
@@ -812,7 +896,7 @@ pub fn switch_proxy(api_port: u16, group: &str, member: &str) -> Result<(), Engi
     let group = group.trim();
     let group = if group.is_empty() { "proxy" } else { group };
     let enc_group = utf8_percent_encode(group, NON_ALPHANUMERIC).to_string();
-    let client = http_client(Duration::from_secs(3));
+    let client = http_client(api_port, Duration::from_secs(3))?;
     let url = format!("http://127.0.0.1:{api_port}/proxies/{enc_group}");
     let body = serde_json::to_string(&json!({ "name": member }))
         .map_err(|e| EngineError::Http(e.to_string()))?;
@@ -850,7 +934,7 @@ pub fn api_delay(api_port: u16, tag: &str, url: &str, timeout_ms: u32) -> Result
         "http://127.0.0.1:{api_port}/proxies/{enc_tag}/delay?timeout={timeout_ms}&url={enc_url}"
     );
     let timeout = Duration::from_millis(timeout_ms as u64 + 1500).max(Duration::from_millis(2000));
-    let client = http_client(timeout);
+    let client = http_client(api_port, timeout).map_err(|e| e.to_string())?;
     let resp = match client.get(&req_url).send() {
         Ok(r) => r,
         Err(e) => {
@@ -888,6 +972,8 @@ pub struct Engine {
     /// Auxiliary companion processes (for example the sing-box TUN front-end
     /// used by the Xray route-only integration). Killed by `stop()`.
     extra_children: Vec<Child>,
+    #[cfg(target_os="linux")]
+    helper: Option<crate::tun_helper::Lease>,
     /// TUN interface whose system DNS was redirected to the gateway.
     tun_dns_interface: Option<String>,
     monitor_stop: Option<Arc<AtomicBool>>,
@@ -906,6 +992,8 @@ impl Engine {
             log_file: log_file.into(),
             child: Arc::new(Mutex::new(None)),
             extra_children: Vec::new(),
+            #[cfg(target_os="linux")]
+            helper: None,
             tun_dns_interface: None,
             monitor_stop: None,
             monitor: None,
@@ -1041,6 +1129,14 @@ impl Engine {
             .map_err(|e| EngineError::StartFailed(format!("failed to start {label}: {e}")))
     }
 
+    #[cfg(target_os="linux")]
+    pub fn start_helper(&mut self, settings:&Settings, notify:Box<dyn Fn(EngineEvent)+Send+Sync>)->Result<(),String>{
+        if self.helper.is_none() {
+            self.helper=Some(crate::tun_helper::start(settings,self.child.clone(),notify)?);
+        }
+        Ok(())
+    }
+
     /// Apply the optional "auto system DNS to gateway" platform hook.
     fn configure_tun_platform(&mut self, settings: &Settings) {
         if !settings.tun.enabled {
@@ -1078,9 +1174,10 @@ impl Engine {
         {
             return Ok(());
         }
-        let config = build_singbox_tun_frontend_config(settings, mixed_port)
+        let mut config = build_singbox_tun_frontend_config(settings, mixed_port)
             .map_err(|e| EngineError::StartFailed(e.to_string()))?;
         fs::create_dir_all(&self.run_dir)?;
+        adapt_dns_for_core(&mut config, sing_box_bin);
         let config_path = self.run_dir.join("tun-frontend.json");
         let bytes = serde_json::to_vec_pretty(&config).map_err(io::Error::other)?;
         write_private(&config_path, &bytes)?;
@@ -1200,7 +1297,7 @@ impl Engine {
         if !port_free(opts.api_port) {
             return Err(EngineError::PortInUse(opts.api_port));
         }
-        let config = match settings {
+        let mut config = match settings {
             Some(settings) => {
                 build_singbox_pool_with_settings(profiles, groups, opts, template, settings)
             }
@@ -1208,6 +1305,8 @@ impl Engine {
         }
         .map_err(|e| EngineError::StartFailed(e.to_string()))?;
         fs::create_dir_all(&self.run_dir)?;
+        secure_controller(&mut config, opts.api_port)?;
+        adapt_dns_for_core(&mut config, sing_box_bin);
         let config_path = self.run_dir.join("sing-box.json");
         let bytes = serde_json::to_vec_pretty(&config).map_err(io::Error::other)?;
         write_private(&config_path, &bytes)?;
@@ -1341,7 +1440,7 @@ impl Engine {
         if !port_free(opts.mixed_port) {
             return Err(EngineError::PortInUse(opts.mixed_port));
         }
-        let config = match settings {
+        let mut config = match settings {
             Some(settings) => {
                 build_singbox_single_with_settings(profile, opts, template, settings)
             }
@@ -1349,6 +1448,7 @@ impl Engine {
         }
         .map_err(|e| EngineError::StartFailed(e.to_string()))?;
         fs::create_dir_all(&self.run_dir)?;
+        adapt_dns_for_core(&mut config, sing_box_bin);
         let config_path = self.run_dir.join("sing-box-single.json");
         let bytes = serde_json::to_vec_pretty(&config).map_err(io::Error::other)?;
         write_private(&config_path, &bytes)?;
@@ -1631,6 +1731,8 @@ impl Engine {
 
     /// Kill the child (if any), join the monitor and clear status. Idempotent.
     pub fn stop(&mut self) {
+        #[cfg(target_os="linux")]
+        drop(self.helper.take());
         if let Some(flag) = self.monitor_stop.take() {
             flag.store(true, Ordering::SeqCst);
         }
@@ -1919,7 +2021,7 @@ fn real_test_singbox(
         bypass_lan: false,
     };
     let probe = probe_settings(settings);
-    let config = match build_singbox_pool_with_settings(
+    let mut config = match build_singbox_pool_with_settings(
         profiles,
         &[],
         &opts,
@@ -1936,6 +2038,11 @@ fn real_test_singbox(
         report_all(profiles, "could not create run dir", on_result);
         return;
     }
+    if let Err(e) = secure_controller(&mut config, api_port) {
+        report_all(profiles, &e.to_string(), on_result);
+        return;
+    }
+    adapt_dns_for_core(&mut config, bin);
     let (config_path, log_path) = unique_test_paths(run_dir, "sing-box");
     let bytes = match serde_json::to_vec_pretty(&config) {
         Ok(b) => b,
@@ -2321,7 +2428,7 @@ fn start_transient_single(
     let mixed_port = ports[0];
     let opts = SingleOptions { mixed_port };
     let probe = probe_settings(settings);
-    let config = match core {
+    let mut config = match core {
         CoreKind::SingBox => build_singbox_single_with_settings(
             profile,
             &opts,
@@ -2339,6 +2446,9 @@ fn start_transient_single(
     }
     .map_err(|e| short(&e.to_string(), 100))?;
     fs::create_dir_all(run_dir).map_err(|_| "could not create run dir".to_string())?;
+    if core == CoreKind::SingBox {
+        adapt_dns_for_core(&mut config, bin);
+    }
     let (config_path, log_path) = unique_test_paths(run_dir, core.label());
     let bytes = serde_json::to_vec_pretty(&config).map_err(|_| "config error".to_string())?;
     if write_private(&config_path, &bytes).is_err() {
@@ -2876,13 +2986,11 @@ mod tests {
     }
 
     fn live_sing_box() -> Option<PathBuf> {
-        let p = PathBuf::from("/home/ronin/.local/share/v2rayN/bin/sing_box/sing-box");
-        crate::engine::is_executable_file(&p).then_some(p)
+        find_core(CoreKind::SingBox, &Settings::default()).ok()
     }
 
     fn live_xray() -> Option<PathBuf> {
-        let p = PathBuf::from("/home/ronin/.local/share/v2rayN/bin/xray/xray");
-        crate::engine::is_executable_file(&p).then_some(p)
+        find_core(CoreKind::Xray, &Settings::default()).ok()
     }
 
     fn synthetic_ss(id: &str, port: u16) -> Profile {
@@ -2942,7 +3050,10 @@ mod tests {
         assert!(engine.is_pool());
 
         // Clash API /proxies answers without env proxy interference.
-        let client = http_client(Duration::from_secs(2));
+        let unauthorized = reqwest::blocking::Client::builder().no_proxy().build().unwrap()
+            .get(format!("http://127.0.0.1:{api}/proxies")).send().unwrap();
+        assert_eq!(unauthorized.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let client = http_client(api, Duration::from_secs(2)).unwrap();
         let proxies_text = client
             .get(format!("http://127.0.0.1:{api}/proxies"))
             .send()
@@ -3058,7 +3169,7 @@ mod tests {
             r#"{{"outbounds":[{{"type":"socks","tag":"proxy","server":"127.0.0.1","server_port":{closed}}}]}}"#
         );
         let xray_cfg = format!(
-            r#"{{"outbounds":[{{"protocol":"socks","tag":"proxy","settings":{{"servers":[{{"address":"127.0.0.1","port":{closed}}}]}}}}]}}"#
+            r#"{{"outbounds":[{{"protocol":"socks","tag":"proxy","settings":{{"address":"127.0.0.1","port":{closed}}}}}]}}"#
         );
         let make = |raw: String, id: &str| Profile {
             id: id.into(),

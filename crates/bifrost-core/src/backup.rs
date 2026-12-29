@@ -471,6 +471,16 @@ pub fn apply_restore(
                 settings_replaced: true,
                 ..RestoreSummary::default()
             };
+            // Executables and update consent belong to this machine. A remote
+            // backup must not select a program to run or where to get updates.
+            let mut incoming = incoming;
+            incoming.settings.sing_box_path.clone_from(&current.settings.sing_box_path);
+            incoming.settings.xray_path.clone_from(&current.settings.xray_path);
+            incoming.settings.system_proxy_settings.custom_script_path.clone_from(
+                &current.settings.system_proxy_settings.custom_script_path,
+            );
+            incoming.settings.updates.clone_from(&current.settings.updates);
+            incoming.settings.webdav.clone_from(&current.settings.webdav);
             *current = incoming;
             summary
         }
@@ -482,17 +492,7 @@ pub fn write_private_file(path: &Path, text: &str) -> Result<(), String> {
     if path.as_os_str().is_empty() {
         return Err("Choose a destination file".to_string());
     }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|e| format!("Could not create folder: {e}"))?;
-    }
-    fs::write(path, text).map_err(|e| format!("Could not write file: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    }
+    crate::store::write_private(path, text.as_bytes()).map_err(|e| format!("Could not write file: {e}"))?;
     Ok(())
 }
 
@@ -525,9 +525,7 @@ pub fn default_backup_path(config_dir: &Path) -> std::path::PathBuf {
         .join(format!("bifrost-backup-{}.json", now_unix()))
 }
 
-/// Remove WebDAV credentials/settings before sharing a backup? Backup intentionally contains
-/// everything, including WebDAV settings. This helper exposes a state without WebDAV secrets
-/// for callers that want a lighter export (not used by full backups).
+/// Exclude the WebDAV account from remote backups. Profile secrets remain sensitive.
 pub fn redact_state_secrets(state: &PersistedState) -> PersistedState {
     let mut copy = state.clone();
     copy.settings.webdav = crate::model::WebDavSettings::default();

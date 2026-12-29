@@ -934,45 +934,21 @@ fn append_singbox_dns_routing_rule(
                 !expected.cidrs.is_empty()
             };
             if apply_expected {
-                // In sing-box 1.13 a DNS rule can carry response IP matchers; an
-                // answer that misses them is rejected and evaluation continues to
-                // the fallback rule below.
-                let mut added = 0usize;
+                // Evaluate the direct answer first, returning it only if the
+                // address matches. Otherwise the remote fallback below runs.
+                let tag = format!("direct-response-{}", rules.len());
+                let mut evaluate = matcher.clone();
+                evaluate.insert("action".into(), json!("evaluate"));
+                evaluate.insert("server".into(), json!(direct_tag));
+                evaluate.insert("tag".into(), json!(tag));
+                rules.push(Value::Object(evaluate));
                 if !expected.cidrs.is_empty() {
-                    let mut r = matcher.clone();
-                    r.insert("ip_cidr".to_string(), json!(expected.cidrs));
-                    r.insert("server".to_string(), Value::String(direct_tag.to_string()));
-                    rules.push(Value::Object(r));
-                    added += 1;
+                    rules.push(json!({"match_response": tag, "action": "respond", "ip_cidr": expected.cidrs}));
                 }
-                for region in &matching_regions {
-                    let tag = sets.add_remote("geoip", region);
-                    if tag.is_empty() {
-                        continue;
-                    }
-                    let mut r = matcher.clone();
-                    let mut tags: Vec<String> = r
-                        .get("rule_set")
-                        .and_then(Value::as_array)
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_string)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    if !tags.contains(&tag) {
-                        tags.push(tag);
-                    }
-                    r.insert("rule_set".to_string(), json!(tags));
-                    r.insert("server".to_string(), Value::String(direct_tag.to_string()));
-                    rules.push(Value::Object(r));
-                    added += 1;
-                }
-                if added == 0 {
-                    let mut r = matcher.clone();
-                    r.insert("server".to_string(), Value::String(direct_tag.to_string()));
-                    rules.push(Value::Object(r));
+                if !matching_regions.is_empty() {
+                    let tags: Vec<_> = matching_regions.iter()
+                        .map(|r| sets.add_remote("geoip", r)).collect();
+                    rules.push(json!({"match_response": tag, "action": "respond", "rule_set": tags}));
                 }
                 let mut fallback = matcher;
                 fallback.insert("server".to_string(), Value::String(remote_tag.to_string()));
@@ -3438,27 +3414,16 @@ fn xray_settings(p: &Profile) -> Result<Value, ConfigError> {
             {
                 user.insert("flow".to_string(), Value::String(flow));
             }
-            Ok(json!({
-                "vnext": [{
-                    "address": address,
-                    "port": port,
-                    "users": [Value::Object(user)]
-                }]
-            }))
+            insert_str(&mut user, "address", address);
+            user.insert("port".into(), json!(port));
+            Ok(Value::Object(user))
         }
         Protocol::Vmess => {
             let uuid = p.uuid.as_deref().unwrap_or("").trim();
             let security = trim_opt(&p.encryption).unwrap_or_else(|| "auto".to_string());
             Ok(json!({
-                "vnext": [{
-                    "address": address,
-                    "port": port,
-                    "users": [{
-                        "id": uuid,
-                        "alterId": p.alter_id,
-                        "security": security
-                    }]
-                }]
+                "address": address, "port": port, "id": uuid,
+                "alterId": p.alter_id, "security": security
             }))
         }
         Protocol::Trojan => {
@@ -3470,7 +3435,7 @@ fn xray_settings(p: &Profile) -> Result<Value, ConfigError> {
                 "password",
                 p.password.as_deref().unwrap_or("").trim(),
             );
-            Ok(json!({ "servers": [Value::Object(server)] }))
+            Ok(Value::Object(server))
         }
         Protocol::Shadowsocks => {
             let mut server = Map::new();
@@ -3501,37 +3466,15 @@ fn xray_settings(p: &Profile) -> Result<Value, ConfigError> {
                     server.insert("pluginOpts".to_string(), Value::String(opts));
                 }
             }
-            Ok(json!({ "servers": [Value::Object(server)] }))
+            Ok(Value::Object(server))
         }
-        Protocol::Socks => {
-            let mut server = Map::new();
-            insert_str(&mut server, "address", address);
-            server.insert("port".to_string(), json!(port));
+        Protocol::Socks | Protocol::Http => {
+            let mut server = json!({ "address": address, "port": port });
             if nonempty(&p.username) || nonempty(&p.password) {
-                server.insert(
-                    "users".to_string(),
-                    json!([{
-                        "user": p.username.clone().unwrap_or_default(),
-                        "pass": p.password.clone().unwrap_or_default()
-                    }]),
-                );
+                server["user"] = json!(p.username.as_deref().unwrap_or_default());
+                server["pass"] = json!(p.password.as_deref().unwrap_or_default());
             }
-            Ok(json!({ "servers": [Value::Object(server)] }))
-        }
-        Protocol::Http => {
-            let mut server = Map::new();
-            insert_str(&mut server, "address", address);
-            server.insert("port".to_string(), json!(port));
-            if nonempty(&p.username) || nonempty(&p.password) {
-                server.insert(
-                    "users".to_string(),
-                    json!([{
-                        "user": p.username.clone().unwrap_or_default(),
-                        "pass": p.password.clone().unwrap_or_default()
-                    }]),
-                );
-            }
-            Ok(json!({ "servers": [Value::Object(server)] }))
+            Ok(server)
         }
         other => Err(ConfigError::Unsupported(format!(
             "{} is not supported by the Xray builder",
@@ -3905,6 +3848,13 @@ fn xray_outbound_settings(
                 "allow" | "skip" => mux.xray_xudp_proxy_udp443.trim().to_ascii_lowercase(),
                 _ => "reject".to_string(),
             };
+            // Current Xray reads multiplex under the protocol settings.
+            // Keep the older outbound key for 26.x builds predating this change.
+            out.get_mut("settings").unwrap()["multiplex"] = json!({
+                "maxInnerConns": mux.xray_concurrency,
+                "xudpMaxInnerConns": mux.xray_xudp_concurrency,
+                "xudpProxyUDP443": udp443,
+            });
             out.insert(
                 "mux".to_string(),
                 json!({
@@ -4903,36 +4853,16 @@ fn derive_config_endpoint(value: &Value, core: CoreChoice) -> (String, u16) {
         CoreChoice::Xray => {
             if let Some(outbounds) = value.get("outbounds").and_then(Value::as_array) {
                 for out in outbounds {
-                    let settings = out.get("settings");
-                    if let Some(v) = settings
-                        .and_then(|s| s.get("vnext"))
-                        .and_then(Value::as_array)
-                        .and_then(|a| a.first())
-                    {
-                        let addr = v.get("address").and_then(Value::as_str).unwrap_or("");
-                        let port = v
-                            .get("port")
-                            .and_then(Value::as_u64)
-                            .and_then(|p| u16::try_from(p).ok())
-                            .unwrap_or(443);
-                        if !addr.trim().is_empty() {
-                            return (addr.trim().to_string(), port);
-                        }
-                    }
-                    if let Some(v) = settings
-                        .and_then(|s| s.get("servers"))
-                        .and_then(Value::as_array)
-                        .and_then(|a| a.first())
-                    {
-                        let addr = v.get("address").and_then(Value::as_str).unwrap_or("");
-                        let port = v
-                            .get("port")
-                            .and_then(Value::as_u64)
-                            .and_then(|p| u16::try_from(p).ok())
-                            .unwrap_or(443);
-                        if !addr.trim().is_empty() {
-                            return (addr.trim().to_string(), port);
-                        }
+                    let Some(settings) = out.get("settings") else { continue; };
+                    // Imported custom configs may still use the legacy nested format.
+                    let nested = settings.get("vnext").or_else(|| settings.get("servers"))
+                        .and_then(Value::as_array).and_then(|a| a.first());
+                    let v = nested.unwrap_or(settings);
+                    let addr = v.get("address").and_then(Value::as_str).unwrap_or("");
+                    let port = v.get("port").and_then(Value::as_u64)
+                        .and_then(|p| u16::try_from(p).ok()).unwrap_or(443);
+                    if !addr.trim().is_empty() {
+                        return (addr.trim().to_string(), port);
                     }
                 }
             }
@@ -5530,7 +5460,7 @@ mod tests {
         let out = &cfg["outbounds"][0];
         assert_eq!(out["tag"], "proxy");
         assert_eq!(out["protocol"], "vless");
-        let user = &out["settings"]["vnext"][0]["users"][0];
+        let user = &out["settings"];
         assert_eq!(user["id"], UUID);
         assert_eq!(user["encryption"], "none");
         assert_eq!(user["flow"], "xtls-rprx-vision");
@@ -5620,14 +5550,14 @@ mod tests {
         enc.encryption = Some(format!("mlkem768x25519plus.native.0rtt.{PBK}"));
         let cfg = build_xray_single(&enc, &opts).unwrap();
         assert_eq!(
-            cfg["outbounds"][0]["settings"]["vnext"][0]["users"][0]["encryption"],
+            cfg["outbounds"][0]["settings"]["encryption"],
             format!("mlkem768x25519plus.native.0rtt.{PBK}")
         );
 
         // vmess
         let cfg = build_xray_single(&vmess(), &opts).unwrap();
         assert_eq!(cfg["outbounds"][0]["protocol"], "vmess");
-        let u = &cfg["outbounds"][0]["settings"]["vnext"][0]["users"][0];
+        let u = &cfg["outbounds"][0]["settings"];
         assert_eq!(u["id"], UUID);
         assert_eq!(u["alterId"], 0);
         assert_eq!(u["security"], "auto");
@@ -5641,7 +5571,7 @@ mod tests {
         let cfg = build_xray_single(&tr, &opts).unwrap();
         assert_eq!(cfg["outbounds"][0]["protocol"], "trojan");
         assert_eq!(
-            cfg["outbounds"][0]["settings"]["servers"][0]["password"],
+            cfg["outbounds"][0]["settings"]["password"],
             "synthetic-secret"
         );
         assert_eq!(
@@ -5654,7 +5584,7 @@ mod tests {
         ss.plugin = Some("simple-obfs".into());
         ss.plugin_opts = Some("obfs=http;obfs-host=cdn.example.net".into());
         let cfg = build_xray_single(&ss, &opts).unwrap();
-        let srv = &cfg["outbounds"][0]["settings"]["servers"][0];
+        let srv = &cfg["outbounds"][0]["settings"];
         assert_eq!(srv["method"], "aes-256-gcm");
         assert_eq!(srv["plugin"], "obfs-local");
         assert_eq!(srv["pluginOpts"], "obfs=http;obfs-host=cdn.example.net");
@@ -5666,7 +5596,7 @@ mod tests {
         let cfg = build_xray_single(&socks, &opts).unwrap();
         assert_eq!(cfg["outbounds"][0]["protocol"], "socks");
         assert_eq!(
-            cfg["outbounds"][0]["settings"]["servers"][0]["users"][0]["user"],
+            cfg["outbounds"][0]["settings"]["user"],
             "u"
         );
         let mut http = base(Protocol::Http);
@@ -5749,7 +5679,9 @@ mod tests {
         let Some(bin) = core_bin("sing_box/sing-box") else {
             return true;
         };
-        validate_with(&bin, &["check", "-c"], name, cfg)
+        let mut runtime = cfg.clone();
+        crate::engine::adapt_dns_for_core(&mut runtime, &bin);
+        validate_with(&bin, &["check", "-c"], name, &runtime)
     }
 
     fn validate_xray(name: &str, cfg: &Value) -> bool {
@@ -5815,7 +5747,7 @@ mod tests {
             CoreChoice::SingBox
         );
         let xray_cfg = json!({
-            "outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"203.0.113.9","port":1080}]}}]
+            "outbounds":[{"protocol":"socks","settings":{"address":"203.0.113.9","port":1080}}]
         });
         assert_eq!(
             detect_config_core_value(&xray_cfg).unwrap(),
@@ -5904,6 +5836,7 @@ mod tests {
     fn policy_groups_and_chain_generate_valid_singbox_and_xray() {
         let mut a = vless();
         a.id = "p-a".into();
+        a.tls = TlsMode::Tls;
         a.remarks = "Node A".into();
         let mut b = vless();
         b.id = "p-b".into();
@@ -5913,6 +5846,7 @@ mod tests {
         b.sni = Some("ws.example.net".into());
         let mut c = vless();
         c.id = "p-c".into();
+        c.tls = TlsMode::Tls;
         c.remarks = "Node C".into();
         c.detour = Some("p-b".into());
         let profiles = vec![a, b, c];
@@ -6631,6 +6565,7 @@ mod tests {
         active.id = "p-xr".into();
         let mut other = vless();
         other.id = "p-other".into();
+        other.tls = TlsMode::Tls;
         other.remarks = "Other Node".into();
         let profiles = vec![active.clone(), other];
         let groups = vec![
@@ -6962,9 +6897,10 @@ mod tests {
             && r["rules"][0]["query_type"] == json!([1, 28])));
         assert!(drules.iter().any(|r| r["domain"] == json!(["resolver.example", "cdn.example", "localhost", "dns.google", "dns.alidns.com", "dns.pub", "doh.pub", "one.one.one.one", "cloudflare-dns.com", "dns.quad9.net"])
             || r["server"] == "hosts"));
-        assert!(drules.iter().any(|r| r["domain_suffix"] == json!(["example.cn"])
-            && r["ip_cidr"] == json!(["192.168.0.0/16"])
-            && r["server"] == "direct-dns"));
+        assert!(drules.windows(2).any(|pair| pair[0]["domain_suffix"] == json!(["example.cn"])
+            && pair[0]["action"] == "evaluate" && pair[0]["server"] == "direct-dns"
+            && pair[1]["match_response"] == pair[0]["tag"] && pair[1]["action"] == "respond"
+            && pair[1]["ip_cidr"] == json!(["192.168.0.0/16"])));
         assert!(drules.iter().any(|r| r["domain_suffix"] == json!(["example.cn"])
             && r["server"] == "remote-dns"));
         assert!(drules.iter().any(|r| r["domain_suffix"] == json!(["example.com"])

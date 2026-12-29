@@ -123,10 +123,8 @@ pub fn fetch_ip_info(api_url: &str, proxy_url: Option<&str>) -> Result<IpInfo, S
     if !status.is_success() {
         return Err(format!("IP API returned HTTP {}", status.as_u16()));
     }
-    let body = resp
-        .text()
-        .map_err(|e| format!("could not read IP API response: {e}"))?;
-    parse_ip_info_response(&body)
+    let body = crate::bounded_body(resp, 1024 * 1024)?;
+    parse_ip_info_response(&String::from_utf8_lossy(&body))
 }
 
 #[cfg(test)]

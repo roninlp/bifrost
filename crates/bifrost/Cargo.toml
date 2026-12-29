@@ -6,8 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
-# Headless `--scene` / `--snap` / `--tree` / `--script` flags are built into debug
-# builds; release builds include them when this feature is enabled.
+# Enable Rune's headless --scene / --snap / --tree / --script flags on demand.
 tooling = ["rune/tooling"]
 
 [package.metadata.rune.bundle]

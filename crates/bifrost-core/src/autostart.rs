@@ -170,6 +170,10 @@ pub fn apply(enabled: bool, exec: &str) -> Result<(), String> {
 }
 
 pub fn current_executable() -> Result<String, String> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some(image) = crate::appimage::AppImage::running() {
+        return Ok(image.path().to_string_lossy().into_owned());
+    }
     std::env::current_exe()
         .map(|p| p.to_string_lossy().to_string())
         .map_err(|e| format!("could not determine executable path: {e}"))

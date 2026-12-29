@@ -95,6 +95,7 @@ pub fn canonical_stack(value: &str) -> String {
 
 pub fn canonical_integration(value: &str) -> String {
     match value.trim().to_ascii_lowercase().as_str() {
+        "linux_helper" if cfg!(target_os="linux") => "linux_helper".into(),
         "xray_route_only" | "xray" | "route_only" | "legacy" => "xray_route_only".to_string(),
         _ => "singbox".to_string(),
     }
@@ -124,7 +125,7 @@ pub fn validate_tun(t: &TunSettings) -> Result<(), String> {
         return Err("TUN stack must be gvisor, system or mixed.".into());
     }
     let integration = t.integration.trim().to_ascii_lowercase();
-    if !matches!(integration.as_str(), "singbox" | "xray_route_only") {
+    if !matches!(integration.as_str(), "singbox" | "xray_route_only") && !(cfg!(target_os="linux") && integration=="linux_helper") {
         return Err("TUN integration must be sing-box TUN or Xray route-only.".into());
     }
     if !(1280..=65_535).contains(&t.mtu) {

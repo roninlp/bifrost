@@ -49,6 +49,7 @@ pub const SCENES: &[Scene] = &[
     ("demo-clash-unavailable", scene_clash_unavailable),
     ("demo-shortcuts", scene_shortcuts),
     ("demo-updates", scene_updates),
+    ("demo-core-setup", scene_core_setup),
     ("demo-settings-zh", scene_settings_zh),
 ];
 
@@ -198,6 +199,14 @@ fn scene_shortcuts(s: &mut State) {
 fn scene_updates(s: &mut State) {
     scene_demo(s);
     s.open_updates();
+}
+
+fn scene_core_setup(s: &mut State) {
+    scene_disconnected(s);
+    s.snapshot.cores.sing_box = None;
+    s.open_core_setup(bifrost_core::CoreKind::SingBox);
+    s.updates_core.insert("sing-box".into(), Default::default());
+    s.updates_status = None;
 }
 
 /// 14i. `demo-settings-zh` — Settings in Simplified Chinese with Teal accent and larger type.

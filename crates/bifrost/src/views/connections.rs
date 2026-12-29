@@ -10,6 +10,7 @@ use rune_kit::{
     Placement, Spinner, TextInput,
 };
 
+use crate::i18n::t;
 use crate::icons as ic;
 use crate::state::{DelayView, GroupFilter, ListEntry, MenuKind, State};
 use crate::theme;
@@ -569,7 +570,29 @@ fn failed_bar(message: &str, k: &Kit) -> El {
 }
 
 fn hint_bar(state: &State, k: &Kit) -> El {
-    let has_selected = state.selected_profile().is_some();
+    let selected = state.selected_profile();
+    let has_selected = selected.is_some();
+    if let Some(kind) = selected.and_then(|p| state.missing_core(p)) {
+        return status_frame(k)
+            .child(widgets::dot(k.c.text_muted, 6.0).key("ss-dot"))
+            .child(
+                text(format!("{} {}", kind.label(), t("updates.required")))
+                    .font(theme::sans(12.0, 500.0))
+                    .color(k.c.text_base)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate()
+                    .key("ss-state"),
+            )
+            .child(
+                Button::new(t("updates.setup_button"))
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut State| s.open_core_setup(kind))
+                    .build(k)
+                    .key("setup-missing-core"),
+            );
+    }
     status_frame(k)
         .child(widgets::dot(k.c.text_faint, 6.0).key("ss-dot"))
         .child(
@@ -608,6 +631,7 @@ fn hint_bar(state: &State, k: &Kit) -> El {
 // ---------------------------------------------------------------------------
 // Search row
 // ---------------------------------------------------------------------------
+
 
 fn search_row(state: &State, k: &Kit, pad: f32) -> El {
     let total = {
