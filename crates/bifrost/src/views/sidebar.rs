@@ -1,11 +1,12 @@
 //! Left sidebar: ember brand mark, page links, subscription groups and a quiet connection summary.
 
-use bifrost_core::EngineStatus;
+use bifrost_core::{EngineStatus, RuleType};
 use rune::{Color, Cursor, El, ScrollSpec, col, icon, row, text};
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, Spinner};
 
+use crate::i18n::t;
 use crate::icons as ic;
-use crate::state::{GroupFilter, Page, State};
+use crate::state::{Dialog, GroupFilter, Page, State};
 use crate::theme;
 use crate::views::widgets;
 
@@ -42,7 +43,7 @@ pub fn sidebar(state: &State, k: &Kit, narrow: bool) -> El {
                             .truncate(),
                     )
                     .child(
-                        text("proxy client")
+                        text(t("app.tagline"))
                             .font(theme::mono(10.0, 450.0))
                             .color(k.c.text_faint)
                             .truncate(),
@@ -62,7 +63,7 @@ pub fn sidebar(state: &State, k: &Kit, narrow: bool) -> El {
                 nav_row(
                     "nav-connections",
                     &ic::SERVER,
-                    "Connections",
+                    t("nav.connections"),
                     state.snapshot.profiles.len().to_string(),
                     on_connections_all,
                     k,
@@ -77,7 +78,7 @@ pub fn sidebar(state: &State, k: &Kit, narrow: bool) -> El {
                 nav_row(
                     "nav-subscriptions",
                     &ic::SUBSCRIPTIONS,
-                    "Subscriptions",
+                    t("nav.subscriptions"),
                     state.snapshot.subscriptions.len().to_string(),
                     on_subscriptions,
                     k,
@@ -86,6 +87,77 @@ pub fn sidebar(state: &State, k: &Kit, narrow: bool) -> El {
                     s.page = Page::Subscriptions;
                     s.menu = None;
                 }),
+            )
+            .child(
+                nav_row(
+                    "nav-routing",
+                    &ic::ROUTE,
+                    t("nav.routing"),
+                    state.snapshot.settings.routing.rules.len().to_string(),
+                    state.dialog == Dialog::Routing,
+                    k,
+                )
+                .on_press(|s: &mut State| s.open_routing()),
+            )
+            .child(
+                nav_row(
+                    "nav-dns",
+                    &ic::GLOBE,
+                    t("nav.dns"),
+                    state
+                        .snapshot
+                        .settings
+                        .routing
+                        .rules
+                        .iter()
+                        .filter(|r| matches!(r.rule_type, RuleType::Dns | RuleType::All))
+                        .count()
+                        .to_string(),
+                    state.dialog == Dialog::Dns,
+                    k,
+                )
+                .on_press(|s: &mut State| s.open_dns()),
+            )
+            .child(
+                nav_row(
+                    "nav-integration",
+                    &ic::POWER,
+                    t("nav.integration"),
+                    if state.snapshot.settings.tun.enabled {
+                        "TUN".to_string()
+                    } else {
+                        String::new()
+                    },
+                    state.dialog == Dialog::Integration,
+                    k,
+                )
+                .on_press(|s: &mut State| s.open_integration()),
+            )
+            .child(
+                nav_row(
+                    "nav-clash",
+                    &ic::GAUGE,
+                    t("nav.clash"),
+                    state.snapshot.clash_connections.len().to_string(),
+                    state.dialog == Dialog::Clash,
+                    k,
+                )
+                .on_press(|s: &mut State| s.open_clash()),
+            )
+            .child(
+                nav_row(
+                    "nav-logs",
+                    &ic::CLOCK,
+                    t("nav.logs"),
+                    if state.snapshot.logs.is_empty() {
+                        String::new()
+                    } else {
+                        state.snapshot.logs.len().to_string()
+                    },
+                    state.dialog == Dialog::Logs,
+                    k,
+                )
+                .on_press(|s: &mut State| s.open_logs()),
             ),
     );
 
@@ -98,7 +170,7 @@ pub fn sidebar(state: &State, k: &Kit, narrow: bool) -> El {
                 .pr(4.0)
                 .items_center()
                 .child(
-                    text("GROUPS")
+                    text(t("nav.groups"))
                         .font(theme::caps(10.0))
                         .color(k.c.text_faint)
                         .grow(1.0),
@@ -206,7 +278,7 @@ pub fn sidebar(state: &State, k: &Kit, narrow: bool) -> El {
                         row()
                             .key("open-settings")
                             .role("button")
-                            .label("Settings")
+                            .label(t("nav.settings"))
                             .focusable(true)
                             .cursor(Cursor::Pointer)
                             .grow(1.0)
@@ -220,10 +292,40 @@ pub fn sidebar(state: &State, k: &Kit, narrow: bool) -> El {
                             .on_press(|s: &mut State| s.open_settings())
                             .child(icon(&ic::SETTINGS, 14.0).color(k.c.icon_muted))
                             .child(
-                                text("Settings")
+                                text(t("nav.settings"))
                                     .font(theme::sans(12.5, 440.0))
                                     .color(k.c.text_muted),
                             ),
+                    )
+                    .child(
+                        IconButton::new(&ic::DATABASE)
+                            .variant(IconButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .label("Backup & restore")
+                            .help("Backup & restore (local file or WebDAV)")
+                            .on_press(|s: &mut State| s.open_backup_dialog())
+                            .build(k)
+                            .key("backup-open"),
+                    )
+                    .child(
+                        IconButton::new(&ic::KEYBOARD)
+                            .variant(IconButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .label(t("nav.shortcuts"))
+                            .help(t("settings.open_shortcuts"))
+                            .on_press(|s: &mut State| s.open_shortcuts())
+                            .build(k)
+                            .key("shortcuts-open"),
+                    )
+                    .child(
+                        IconButton::new(&ic::REFRESH)
+                            .variant(IconButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .label(t("nav.updates"))
+                            .help(t("settings.open_updates"))
+                            .on_press(|s: &mut State| s.open_updates())
+                            .build(k)
+                            .key("updates-open"),
                     )
                     .child(
                         IconButton::new(if dark { &ic::SUN } else { &ic::MOON })

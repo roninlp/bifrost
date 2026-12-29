@@ -1,6 +1,6 @@
 //! Right-hand inspector: quiet field/value details, latency and connection actions.
 
-use bifrost_core::{EngineStatus, Profile, TlsMode};
+use bifrost_core::{EngineStatus, Profile, SpeedState, TlsMode, UdpState};
 use rune::{El, ScrollSpec, col, el, icon, row, spacer, text};
 use rune_kit::{
     Button, ButtonSkin, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Spinner,
@@ -161,8 +161,22 @@ fn inspector_selected(state: &State, p: &Profile, k: &Kit, narrow: bool) -> El {
     // ---- Latency ---------------------------------------------------------
     body = body.child(latency_section(state, p, k));
 
+    // ---- Speed / UDP measurements ---------------------------------------
+    body = body.child(measurement_section(state, p, k));
+
+    // ---- Per-profile traffic statistics ----------------------------------
+    if state.snapshot.settings.stats_enabled {
+        body = body.child(traffic_section(state, p, k));
+    }
+
+    // ---- Connection IP info (explicit lookup) ----------------------------
+    body = body.child(ip_section(state, p, k));
+
     // ---- Details ---------------------------------------------------------
     let mut details: Vec<(String, String, bool)> = Vec::new();
+    if let Ok(core) = bifrost_core::resolve_profile_core(p, &state.snapshot.settings) {
+        details.push(("Core".into(), core.label().into(), false));
+    }
     details.push(("Transport".into(), network_long(p), false));
     details.push(("Security".into(), security_long(p.tls), false));
     if let Some(sni) = non_empty(&p.sni) {
@@ -203,6 +217,82 @@ fn inspector_selected(state: &State, p: &Profile, k: &Kit, narrow: bool) -> El {
     }
     if !p.local_address.is_empty() {
         details.push(("Local IP".into(), p.local_address.join(", "), true));
+    }
+    if !p.dns.is_empty() {
+        details.push(("DNS".into(), p.dns.join(", "), true));
+    }
+    if let Some(ua) = non_empty(&p.user_agent) {
+        details.push(("User-Agent".into(), ua, true));
+    }
+    {
+        let settings = &state.snapshot.settings;
+        let mux = p
+            .transport
+            .as_ref()
+            .and_then(|t| t.mux.as_ref())
+            .unwrap_or(&settings.mux);
+        if mux.enabled {
+            details.push((
+                "Mux".into(),
+                format!(
+                    "Xray {} / XUDP {} ({}), sing-box {} / {} conns",
+                    mux.xray_concurrency,
+                    mux.xray_xudp_concurrency,
+                    mux.xray_xudp_proxy_udp443,
+                    mux.singbox_protocol,
+                    mux.singbox_max_connections
+                ),
+                false,
+            ));
+        }
+        let frag = p
+            .transport
+            .as_ref()
+            .and_then(|t| t.fragment.as_ref())
+            .unwrap_or(&settings.fragment);
+        if frag.enabled || frag.final_split {
+            details.push((
+                "Fragment".into(),
+                format!(
+                    "{} · {}, {}{}",
+                    if frag.enabled { "TLS" } else { "final only" },
+                    frag.packets,
+                    frag.lengths,
+                    if frag.final_split { " · final split" } else { "" }
+                ),
+                false,
+            ));
+        }
+        if let Some(transport) = &p.transport {
+            let mut tags: Vec<&str> = Vec::new();
+            if transport.mux.is_some() {
+                tags.push("mux");
+            }
+            if transport.fragment.is_some() {
+                tags.push("fragment");
+            }
+            if transport.kcp.is_some() {
+                tags.push("kcp");
+            }
+            if transport.grpc.is_some() {
+                tags.push("grpc");
+            }
+            if transport.happy_eyeballs.is_some() {
+                tags.push("happy eyeballs");
+            }
+            if !tags.is_empty() {
+                details.push(("Overrides".into(), tags.join(", "), false));
+            }
+        }
+    }
+    if let Some(chain) = non_empty(&p.detour)
+        .or_else(|| non_empty(&p.previous_proxy))
+        .or_else(|| non_empty(&p.next_proxy))
+    {
+        details.push(("Chain".into(), format!("via {chain}"), true));
+    }
+    if let Some(region) = bifrost_core::detect_region(p) {
+        details.push(("Region".into(), region, false));
     }
     details.push(("Subscription".into(), sub_name, false));
 
@@ -259,39 +349,134 @@ fn inspector_selected(state: &State, p: &Profile, k: &Kit, narrow: bool) -> El {
             .child(list),
     );
 
-    // ---- Copy link / delete ---------------------------------------------
+    // ---- Copy link / config / delete ------------------------------------
     let copy_id = p.id.clone();
+    let config_id = p.id.clone();
     let delete_id = p.id.clone();
+    let edit_id = p.id.clone();
+    let clone_id = p.id.clone();
+    let rename_id = p.id.clone();
     body = body.child(
-        row()
+        col()
             .key("insp-actions")
             .w_full()
             .gap(6.0)
-            .items_center()
-            .pt(2.0)
             .child(
-                Button::new("Copy link")
-                    .variant(ButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Regular)
-                    .leading_with(|c| icon(&ic::COPY, 12.5).color(c))
-                    .on_press(move |s: &mut State, tx: &mut rune::Tx| s.copy_link(&copy_id, tx))
-                    .build(k)
-                    .key("insp-copy-link"),
-            )
-            .child(spacer())
-            .child(
-                Button::new("Delete")
-                    .variant(ButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Regular)
-                    .skin(
-                        ButtonSkin::for_variant(k, ButtonVariant::GhostMuted)
-                            .ink(k.c.danger.fg)
-                            .icon(k.c.danger.fg),
+                row()
+                    .w_full()
+                    .gap(5.0)
+                    .items_center()
+                    .child(
+                        Button::new("Edit")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Small)
+                            .leading_with(|c| icon(&ic::EDIT, 11.5).color(c))
+                            .on_press(move |s: &mut State| s.open_edit_server(&edit_id))
+                            .build(k)
+                            .key("insp-edit"),
                     )
-                    .leading_with(|c| icon(&ic::TRASH, 12.5).color(c))
-                    .on_press(move |s: &mut State| s.open_confirm_delete_profile(&delete_id))
-                    .build(k)
-                    .key("insp-delete"),
+                    .child(
+                        Button::new("Clone")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut State| {
+                                s.clone_profile(&clone_id);
+                            })
+                            .build(k)
+                            .key("insp-clone"),
+                    )
+                    .child(
+                        Button::new("Rename")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut State| s.open_rename_profile(&rename_id))
+                            .build(k)
+                            .key("insp-rename"),
+                    ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .items_center()
+                    .child(
+                        Button::new("Copy link")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Regular)
+                            .leading_with(|c| icon(&ic::COPY, 12.5).color(c))
+                            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                                s.copy_link(&copy_id, tx)
+                            })
+                            .build(k)
+                            .key("insp-copy-link"),
+                    )
+                    .child(
+                        Button::new("Copy config")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Regular)
+                            .leading_with(|c| icon(&ic::COPY, 12.5).color(c))
+                            .help("Copy the full client config JSON")
+                            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                                s.copy_full_config(&config_id, tx)
+                            })
+                            .build(k)
+                            .key("insp-copy-config"),
+                    ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .items_center()
+                    .child(
+                        Button::new("Share QR")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Regular)
+                            .leading_with(|c| icon(&ic::QR, 12.0).color(c))
+                            .help("Show a QR code for this connection's share link")
+                            .on_press({
+                                let sid = p.id.clone();
+                                move |s: &mut State| s.open_share_profile(&sid)
+                            })
+                            .build(k)
+                            .key("insp-share"),
+                    )
+                    .child(
+                        Button::new("Export…")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Regular)
+                            .leading_with(|c| icon(&ic::DOWNLOAD, 12.0).color(c))
+                            .help("Export share link, Base64, v2rayN URI or full config")
+                            .on_press({
+                                let eid = p.id.clone();
+                                move |s: &mut State| s.open_export_profile(&eid)
+                            })
+                            .build(k)
+                            .key("insp-export"),
+                    ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .items_center()
+                    .child(spacer())
+                    .child(
+                        Button::new("Delete")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Regular)
+                            .skin(
+                                ButtonSkin::for_variant(k, ButtonVariant::GhostMuted)
+                                    .ink(k.c.danger.fg)
+                                    .icon(k.c.danger.fg),
+                            )
+                            .leading_with(|c| icon(&ic::TRASH, 12.5).color(c))
+                            .on_press(move |s: &mut State| {
+                                s.open_confirm_delete_profile(&delete_id)
+                            })
+                            .build(k)
+                            .key("insp-delete"),
+                    ),
             ),
     );
 
@@ -314,6 +499,260 @@ fn inspector_selected(state: &State, p: &Profile, k: &Kit, narrow: bool) -> El {
                 .pb(18.0)
                 .child(body),
         )
+}
+
+fn traffic_section(state: &State, p: &Profile, k: &Kit) -> El {
+    let day = bifrost_core::now_unix() / 86_400;
+    let stat = state.profile_stats(&p.id);
+    let (today_up, today_down, total_up, total_down) = stat
+        .map(|s| {
+            let (tu, td) = s.today_on(day);
+            (tu, td, s.up, s.down)
+        })
+        .unwrap_or((0, 0, 0, 0));
+    let stat_row = |label: &'static str, value: String, key: &'static str| {
+        row()
+            .w_full()
+            .py(4.0)
+            .gap(8.0)
+            .items_center()
+            .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+            .child(
+                text(label)
+                    .font(theme::sans(11.5, 440.0))
+                    .color(k.c.text_muted)
+                    .w(76.0)
+                    .shrink(),
+            )
+            .child(
+                text(value)
+                    .font(theme::mono(11.0, 450.0))
+                    .color(k.c.text_base)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .key(key),
+            )
+    };
+    col()
+        .key("insp-traffic-section")
+        .w_full()
+        .gap(6.0)
+        .child(
+            text("TRAFFIC")
+                .font(theme::caps(10.0))
+                .color(k.c.text_faint),
+        )
+        .child(
+            col()
+                .w_full()
+                .child(widgets::hairline(k))
+                .child(stat_row(
+                    "Today",
+                    format!(
+                        "↓ {} · ↑ {}",
+                        theme::fmt_bytes(today_down),
+                        theme::fmt_bytes(today_up)
+                    ),
+                    "insp-stat-today",
+                ))
+                .child(stat_row(
+                    "Total",
+                    format!(
+                        "↓ {} · ↑ {}",
+                        theme::fmt_bytes(total_down),
+                        theme::fmt_bytes(total_up)
+                    ),
+                    "insp-stat-total",
+                )),
+        )
+}
+
+fn ip_section(state: &State, p: &Profile, k: &Kit) -> El {
+    let busy = state.ip_lookup_busy(&p.id);
+    let info = state.ip_info_for(&p.id);
+    let id = p.id.clone();
+    let value = info
+        .map(|i| i.summary())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Not looked up".to_owned());
+    let mut control: El = if busy {
+        row()
+            .gap(5.0)
+            .items_center()
+            .child(Spinner::new().size(11.0).color(k.c.text_muted).build(k))
+            .child(
+                text("Looking up…")
+                    .font(theme::sans(11.5, 440.0))
+                    .color(k.c.text_muted),
+            )
+    } else {
+        Button::new("Look up IP")
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Small)
+            .leading_with(|c| icon(&ic::GLOBE, 11.5).color(c))
+            .help("Query the configured IP API URL through the active connection")
+            .on_press(move |s: &mut State| s.lookup_ip_info_for(&id))
+            .build(k)
+            .key("insp-ip-lookup")
+    };
+    if busy {
+        control = control.key("insp-ip-busy");
+    }
+    col()
+        .key("insp-ip-section")
+        .w_full()
+        .gap(6.0)
+        .child(
+            text("CONNECTION INFO")
+                .font(theme::caps(10.0))
+                .color(k.c.text_faint),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    text(value)
+                        .font(theme::sans(11.5, 450.0))
+                        .color(if info.is_some() {
+                            k.c.text_base
+                        } else {
+                            k.c.text_faint
+                        })
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap()
+                        .key("insp-ip-info"),
+                )
+                .child(control),
+        )
+}
+
+fn measurement_section(state: &State, p: &Profile, k: &Kit) -> El {
+    let busy = &state.snapshot.busy;
+    let speed_testing = matches!(state.speed_of(&p.id), Some(SpeedState::Testing));
+    let udp_testing = matches!(state.udp_of(&p.id), Some(UdpState::Testing));
+
+    let speed_value: El = match state.speed_of(&p.id) {
+        Some(SpeedState::Testing) => row()
+            .gap(5.0)
+            .items_center()
+            .child(Spinner::new().size(10.0).color(k.c.text_muted).build(k))
+            .child(
+                text("Testing…")
+                    .font(theme::sans(11.5, 450.0))
+                    .color(k.c.text_muted),
+            ),
+        Some(SpeedState::Ok {
+            bytes_per_sec,
+            bytes,
+            elapsed_ms,
+        }) => text(format!("↓ {}", theme::fmt_rate(*bytes_per_sec)))
+            .font(theme::mono(12.0, 550.0))
+            .color(k.c.text_base)
+            .help(format!(
+                "{} in {} ms",
+                theme::fmt_bytes(*bytes),
+                elapsed_ms
+            ))
+            .key("insp-speed-value"),
+        Some(SpeedState::Failed { message }) => {
+            let label = if message.contains("timeout") {
+                "Timeout"
+            } else {
+                "Failed"
+            };
+            text(label.to_owned())
+                .font(theme::sans(11.5, 550.0))
+                .color(k.c.danger.fg)
+                .help(message.clone())
+                .key("insp-speed-value")
+        }
+        None => text("—")
+            .font(theme::mono(12.0, 450.0))
+            .color(k.c.text_faint)
+            .key("insp-speed-value"),
+    };
+
+    let udp_value: El = match state.udp_of(&p.id) {
+        Some(UdpState::Testing) => row()
+            .gap(5.0)
+            .items_center()
+            .child(Spinner::new().size(10.0).color(k.c.text_muted).build(k))
+            .child(
+                text("Testing…")
+                    .font(theme::sans(11.5, 450.0))
+                    .color(k.c.text_muted),
+            ),
+        Some(UdpState::Ok { ms }) => text(format!("{ms} ms"))
+            .font(theme::mono(12.0, 550.0))
+            .color(k.c.text_base)
+            .key("insp-udp-value"),
+        Some(UdpState::Failed { message }) => {
+            let label = if message.contains("timeout") {
+                "Timeout"
+            } else {
+                "Failed"
+            };
+            text(label.to_owned())
+                .font(theme::sans(11.5, 550.0))
+                .color(k.c.danger.fg)
+                .help(message.clone())
+                .key("insp-udp-value")
+        }
+        None => text("—")
+            .font(theme::mono(12.0, 450.0))
+            .color(k.c.text_faint)
+            .key("insp-udp-value"),
+    };
+
+    let id_speed = p.id.clone();
+    let id_udp = p.id.clone();
+    let speed_btn = Button::new("Speed")
+        .variant(ButtonVariant::Neutral)
+        .control_size(ControlSize::Small)
+        .help("Download the speed test URL through this server")
+        .disabled(busy.speed_testing && speed_testing)
+        .on_press(move |s: &mut State| s.test_speed_one(&id_speed))
+        .build(k)
+        .key("insp-test-speed");
+    let udp_btn = Button::new("UDP")
+        .variant(ButtonVariant::Neutral)
+        .control_size(ControlSize::Small)
+        .help("Send a UDP probe to the configured target through this server")
+        .disabled(busy.udp_testing && udp_testing)
+        .on_press(move |s: &mut State| s.test_udp_one(&id_udp))
+        .build(k)
+        .key("insp-test-udp");
+
+    let measure_row = |label: &'static str, value: El, button: El| {
+        row()
+            .w_full()
+            .gap(6.0)
+            .items_center()
+            .child(
+                text(label)
+                    .font(theme::caps(9.0))
+                    .color(k.c.text_faint)
+                    .w(46.0)
+                    .shrink(),
+            )
+            .child(el().grow(1.0).min_w(0.0).child(value))
+            .child(button)
+    };
+
+    col()
+        .key("insp-measure-section")
+        .w_full()
+        .gap(6.0)
+        .child(
+            text("MEASUREMENTS")
+                .font(theme::caps(10.0))
+                .color(k.c.text_faint),
+        )
+        .child(measure_row("SPEED", speed_value, speed_btn))
+        .child(measure_row("UDP", udp_value, udp_btn))
 }
 
 fn non_empty(v: &Option<String>) -> Option<String> {

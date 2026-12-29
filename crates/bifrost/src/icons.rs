@@ -29,6 +29,13 @@ icon!(
     r#"<path d="M1.5 12.5H14.5M3.5 12.5V3.5M12.5 12.5V3.5M3.5 5C5.2 7 6.6 8 8 8C9.4 8 10.8 7 12.5 5M6 12.5V9.4M10 12.5V9.4" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/>"#
 );
 
+// Routing rules (branching arrows).
+icon!(
+    ROUTE,
+    "bifrost-route",
+    r#"<circle cx="3.5" cy="4" r="1.5" stroke="currentColor"/><circle cx="12.5" cy="12" r="1.5" stroke="currentColor"/><circle cx="12.5" cy="4" r="1.5" stroke="currentColor"/><path d="M5 4H11M5 4C8 4 9 7 10 10C10.4 11.2 11 12 11 12H11" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/>"#
+);
+
 // Subscriptions / feed.
 icon!(
     SUBSCRIPTIONS,
@@ -78,6 +85,13 @@ icon!(
     r#"<path d="M8 13.5V3.5M4.2 7L8 3.2L11.8 7" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/>"#
 );
 
+// QR code / sharing.
+icon!(
+    QR,
+    "bifrost-qr",
+    r#"<rect x="2.2" y="2.2" width="4" height="4" stroke="currentColor"/><rect x="9.8" y="2.2" width="4" height="4" stroke="currentColor"/><rect x="2.2" y="9.8" width="4" height="4" stroke="currentColor"/><path d="M9.5 9.5H11.2V11.2H9.5ZM12.4 9.5H13.8V10.9M9.5 12.4V13.8H10.9M12 12H13.8V13.8H12Z" stroke="currentColor"/>"#
+);
+
 // Latency gauge.
 icon!(
     GAUGE,
@@ -90,6 +104,13 @@ icon!(
     DATABASE,
     "bifrost-database",
     r#"<path d="M8 2C10.6 2 12.8 2.9 12.8 4S10.6 6 8 6S3.2 5.1 3.2 4S5.4 2 8 2Z" stroke="currentColor"/><path d="M3.2 4V8C3.2 9.1 5.4 10 8 10S12.8 9.1 12.8 8V4M3.2 8V12C3.2 13.1 5.4 14 8 14S12.8 13.1 12.8 12V8" stroke="currentColor"/>"#
+);
+
+// Keyboard shortcuts.
+icon!(
+    KEYBOARD,
+    "bifrost-keyboard",
+    r#"<rect x="1.8" y="3.8" width="12.4" height="8.4" rx="1.6" stroke="currentColor"/><path d="M4.3 6.4H4.4M6.7 6.4H6.8M9.1 6.4H9.2M11.5 6.4H11.6M4.9 9.3H11.1" stroke-linecap="round" stroke="currentColor"/>"#
 );
 
 // Real-delay test (clock).

@@ -60,6 +60,16 @@ pub fn subscriptions_pane(state: &State, k: &Kit, narrow: bool) -> El {
                 .gap(6.0)
                 .items_center()
                 .child(
+                    Button::new("Update all")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Large)
+                        .leading_with(|c| icon(&ic::REFRESH, 12.5).color(c))
+                        .help("Update enabled subscriptions (honours selected groups and proxy setting)")
+                        .on_press(|s: &mut State| s.refresh_all_subscriptions(None, None))
+                        .build(k)
+                        .key("btn-update-all-subs"),
+                )
+                .child(
                     Button::new("Import from v2rayN")
                         .variant(ButtonVariant::Neutral)
                         .control_size(ControlSize::Large)
@@ -127,13 +137,32 @@ fn sub_row(state: &State, sub: &Subscription, k: &Kit) -> El {
     let source_line = if local {
         "local group".to_owned()
     } else {
-        theme::url_host(&sub.url)
+        let extra = sub.all_urls().len().saturating_sub(1);
+        if extra > 0 {
+            format!("{} (+{extra} more)", theme::url_host(&sub.url))
+        } else {
+            theme::url_host(&sub.url)
+        }
     };
 
     let open_id = sub.id.clone();
     let update_id = sub.id.clone();
-    let rename_id = sub.id.clone();
+    let proxy_update_id = sub.id.clone();
+    let edit_id = sub.id.clone();
     let delete_id = sub.id.clone();
+    let collapse_id = sub.id.clone();
+    let up_id = sub.id.clone();
+    let down_id = sub.id.clone();
+    let copy_id = sub.id.clone();
+    let is_collapsed = sub.collapsed;
+    let is_remote = !local;
+    let sub_idx = state
+        .snapshot
+        .subscriptions
+        .iter()
+        .position(|s| s.id == sub.id)
+        .unwrap_or(0);
+    let sub_count = state.snapshot.subscriptions.len();
 
     let mut actions = row()
         .key("sub-actions")
@@ -141,20 +170,62 @@ fn sub_row(state: &State, sub: &Subscription, k: &Kit) -> El {
         .items_center()
         .shrink()
         .child(
-            IconButton::new(&ic::CHEVRON_RIGHT)
+            IconButton::new(if is_collapsed {
+                &ic::CHEVRON_RIGHT
+            } else {
+                &ic::CHEVRON_DOWN
+            })
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Regular)
+            .label(if is_collapsed { "Expand group" } else { "Collapse group" })
+            .help(if is_collapsed { "Expand group" } else { "Collapse group" })
+            .on_press(move |s: &mut State| s.set_subscription_collapsed(&collapse_id, !is_collapsed))
+            .build(k)
+            .key(format!("sub-collapse-{}", sub.id)),
+        );
+    if sub_idx > 0 {
+        actions = actions.child(
+            IconButton::new(&ic::ARROW_UP)
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Regular)
-                .label("Open connections")
-                .help("Open connections")
+                .label("Move group up")
+                .help("Move group up")
                 .on_press(move |s: &mut State| {
-                    s.page = Page::Connections;
-                    s.group = crate::state::GroupFilter::Sub(open_id.clone());
-                    s.menu = None;
+                    s.reorder_subscription(&up_id, bifrost_core::ReorderAction::Up)
                 })
                 .build(k)
-                .key(format!("sub-open-{}", sub.id)),
+                .key(format!("sub-up-{}", sub.id)),
         );
-    if !local {
+    }
+    if sub_idx + 1 < sub_count {
+        actions = actions.child(
+            IconButton::new(&ic::ARROW_DOWN)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Regular)
+                .label("Move group down")
+                .help("Move group down")
+                .on_press(move |s: &mut State| {
+                    s.reorder_subscription(&down_id, bifrost_core::ReorderAction::Down)
+                })
+                .build(k)
+                .key(format!("sub-down-{}", sub.id)),
+        );
+    }
+    actions = actions.child(
+        IconButton::new(&ic::CHEVRON_RIGHT)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Regular)
+            .label("Open connections")
+            .help("Open connections")
+            .on_press(move |s: &mut State| {
+                s.page = Page::Connections;
+                s.group = crate::state::GroupFilter::Sub(open_id.clone());
+                s.menu = None;
+            })
+            .build(k)
+            .key(format!("sub-open-{}", sub.id)),
+    );
+    if is_remote {
         if refreshing {
             actions = actions.child(
                 IconButton::from_el(Spinner::new().size(13.0).color(k.c.text_muted).build(k))
@@ -167,28 +238,72 @@ fn sub_row(state: &State, sub: &Subscription, k: &Kit) -> El {
                     .key(format!("sub-update-{}", sub.id)),
             );
         } else {
-            actions = actions.child(
-                IconButton::new(&ic::REFRESH)
-                    .variant(IconButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Regular)
-                    .label("Update subscription")
-                    .help("Update subscription")
-                    .on_press(move |s: &mut State| s.refresh_subscription(&update_id))
-                    .build(k)
-                    .key(format!("sub-update-{}", sub.id)),
-            );
+            actions = actions
+                .child(
+                    IconButton::new(&ic::REFRESH)
+                        .variant(IconButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Regular)
+                        .label("Update subscription")
+                        .help(if sub.enabled {
+                            "Update subscription"
+                        } else {
+                            "Update subscription (paused for automatic updates)"
+                        })
+                        .on_press(move |s: &mut State| s.refresh_subscription(&update_id))
+                        .build(k)
+                        .key(format!("sub-update-{}", sub.id)),
+                )
+                .child(
+                    IconButton::new(&ic::GLOBE)
+                        .variant(IconButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Regular)
+                        .label("Update via local proxy")
+                        .help("Update via local proxy")
+                        .on_press(move |s: &mut State| {
+                            s.refresh_subscription_via_proxy(&proxy_update_id)
+                        })
+                        .build(k)
+                        .key(format!("sub-update-proxy-{}", sub.id)),
+                );
         }
     }
+    let share_id = sub.id.clone();
     actions = actions
         .child(
             IconButton::new(&ic::EDIT)
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Regular)
-                .label("Rename")
-                .help("Rename")
-                .on_press(move |s: &mut State| s.open_rename(&rename_id))
+                .label("Edit subscription")
+                .help("Edit subscription")
+                .on_press(move |s: &mut State| s.open_edit_sub(&edit_id))
                 .build(k)
-                .key(format!("sub-rename-{}", sub.id)),
+                .key(format!("sub-edit-{}", sub.id)),
+        )
+        .child(
+            IconButton::new(&ic::QR)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Regular)
+                .label("Share QR code")
+                .help(if is_remote {
+                    "Show QR code for the subscription link"
+                } else {
+                    "Share local group"
+                })
+                .on_press(move |s: &mut State| s.open_share_subscription(&share_id))
+                .build(k)
+                .key(format!("sub-share-{}", sub.id)),
+        )
+        .child(
+            IconButton::new(&ic::COPY)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Regular)
+                .label("Copy group links")
+                .help("Copy group share links")
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    s.copy_group_links(&copy_id, false, tx)
+                })
+                .build(k)
+                .key(format!("sub-copy-{}", sub.id)),
         )
         .child(
             IconButton::new(&ic::TRASH)
@@ -234,7 +349,15 @@ fn sub_row(state: &State, sub: &Subscription, k: &Kit) -> El {
                                 .font(theme::mono(9.5, 550.0))
                                 .color(k.c.text_faint)
                                 .shrink(),
-                        ),
+                        )
+                        .child(if !local && !sub.enabled {
+                            text("OFF")
+                                .font(theme::mono(9.5, 550.0))
+                                .color(k.c.warning.fg)
+                                .shrink()
+                        } else {
+                            el()
+                        }),
                 )
                 .child(
                     text(source_line)
@@ -242,7 +365,16 @@ fn sub_row(state: &State, sub: &Subscription, k: &Kit) -> El {
                         .color(k.c.text_muted)
                         .w_full()
                         .truncate(),
-                ),
+                )
+                .child(if sub.memo.trim().is_empty() {
+                    el()
+                } else {
+                    text(sub.memo.clone())
+                        .font(theme::sans(11.5, 440.0))
+                        .color(k.c.text_faint)
+                        .w_full()
+                        .truncate()
+                }),
         )
         .child(actions);
 

@@ -246,6 +246,7 @@ fn read_raw(db_path: &Path) -> Result<RawDb, V2rayNError> {
                     usage: None,
                     last_error: None,
                     sort,
+                    ..Subscription::default()
                 },
             });
         }
@@ -271,8 +272,64 @@ fn read_raw(db_path: &Path) -> Result<RawDb, V2rayNError> {
     })
 }
 
+fn map_custom_row(
+    row: &Row<'_>,
+    cols: &HashMap<String, usize>,
+) -> Result<RawProfile, String> {
+    let pe = col_string(row, cols, "ProtoExtra").and_then(|s| parse_json_obj(&s));
+    let raw = col_string(row, cols, "Config")
+        .or_else(|| col_string(row, cols, "ConfigText"))
+        .or_else(|| col_string(row, cols, "CustomConfig"))
+        .or_else(|| col_string(row, cols, "Extra"))
+        .or_else(|| jstr(&pe, &["Config", "CustomConfig", "RawConfig", "FullConfig"]))
+        .or_else(|| {
+            col_string(row, cols, "Address")
+                .filter(|s| s.trim_start().starts_with('{'))
+        })
+        .ok_or("missing custom config JSON")?;
+    let core_hint = if let Some(pe) = &pe {
+        jstr(&Some(pe.clone()), &["CoreType", "Core", "CoreName"]).map(|s| {
+            if let Ok(n) = s.trim().parse::<i64>() {
+                match n {
+                    1 => crate::model::CoreChoice::SingBox,
+                    2 => crate::model::CoreChoice::Xray,
+                    _ => crate::model::CoreChoice::Auto,
+                }
+            } else {
+                crate::model::CoreChoice::from_tag(&s)
+            }
+        })
+    } else {
+        None
+    }
+    .or_else(|| {
+        col_i64(row, cols, "CoreType").map(|n| match n {
+            1 => crate::model::CoreChoice::SingBox,
+            2 => crate::model::CoreChoice::Xray,
+            _ => crate::model::CoreChoice::Auto,
+        })
+    });
+    let remarks = col_trimmed(row, cols, "Remarks").unwrap_or_else(|| "Custom config".to_string());
+    let mut profile = crate::config::profile_from_custom_config(&raw, &remarks, core_hint)
+        .map_err(|e| e.to_string())?;
+    profile.detour = col_trimmed(row, cols, "PrevProfile")
+        .or_else(|| col_trimmed(row, cols, "PrevProxy"))
+        .or_else(|| jstr(&pe, &["PrevProxy", "PrevProfile"]));
+    profile.next_proxy = col_trimmed(row, cols, "NextProfile")
+        .or_else(|| col_trimmed(row, cols, "NextProxy"))
+        .or_else(|| jstr(&pe, &["NextProxy", "NextProfile"]));
+    profile.assign_id();
+    Ok(RawProfile {
+        vn_subid: col_trimmed(row, cols, "Subid").unwrap_or_default(),
+        profile,
+    })
+}
+
 fn map_profile_row(row: &Row<'_>, cols: &HashMap<String, usize>) -> Result<RawProfile, String> {
     let config_type = col_i64(row, cols, "ConfigType").ok_or("missing ConfigType")?;
+    if config_type == 2 {
+        return map_custom_row(row, cols);
+    }
     let protocol = match config_type {
         1 => Protocol::Vmess,
         3 => Protocol::Shadowsocks,
@@ -280,9 +337,12 @@ fn map_profile_row(row: &Row<'_>, cols: &HashMap<String, usize>) -> Result<RawPr
         5 => Protocol::Vless,
         6 => Protocol::Trojan,
         7 => Protocol::Hysteria2,
+        8 => Protocol::Tuic,
         9 => Protocol::WireGuard,
         10 => Protocol::Http,
         11 => Protocol::AnyTls,
+        12 => Protocol::Naive,
+        13 => Protocol::Masque,
         _ => return Err(format!("unsupported ConfigType {config_type}")),
     };
     let address_raw = col_trimmed(row, cols, "Address").ok_or("missing Address")?;
@@ -538,6 +598,14 @@ fn map_profile_row(row: &Row<'_>, cols: &HashMap<String, usize>) -> Result<RawPr
             p.mtu = jstr(&pe, &["WgMtu"])
                 .and_then(|s| s.parse::<u32>().ok())
                 .filter(|v| *v > 0);
+            p.dns = jstr(&pe, &["WgDns"])
+                .map(|s| {
+                    s.split(',')
+                        .map(|part| part.trim().to_string())
+                        .filter(|part| !part.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
             p.network = "udp".to_string();
             p.tls = TlsMode::None;
             p.host = None;
@@ -569,8 +637,53 @@ fn map_profile_row(row: &Row<'_>, cols: &HashMap<String, usize>) -> Result<RawPr
             p.mode = None;
             p.xhttp_extra = None;
         }
+        Protocol::Tuic => {
+            let uuid = uuid_col(row, cols).ok_or("missing TUIC uuid")?;
+            let password = password_col.ok_or("missing TUIC password")?;
+            p.uuid = Some(uuid);
+            p.password = Some(password);
+            p.tls = TlsMode::Tls;
+            p.network = "quic".to_string();
+            p.host = None;
+            p.path = None;
+            p.header_type = None;
+            p.mode = None;
+            p.xhttp_extra = None;
+        }
+        Protocol::Naive => {
+            let password = password_col.ok_or("missing Naive password")?;
+            p.password = Some(password);
+            p.username = username;
+            p.tls = TlsMode::Tls;
+            if p.network.is_empty() || p.network == "udp" {
+                p.network = "tcp".to_string();
+            }
+            p.host = None;
+            p.path = None;
+            p.header_type = None;
+            p.mode = None;
+            p.xhttp_extra = None;
+        }
+        Protocol::Masque => {
+            p.username = username;
+            p.password = password_col;
+            p.tls = TlsMode::Tls;
+            p.network = "quic".to_string();
+            p.host = None;
+            p.path = None;
+            p.header_type = None;
+            p.mode = None;
+            p.xhttp_extra = None;
+        }
         _ => return Err("unsupported protocol".to_string()),
     }
+
+    p.detour = col_trimmed(row, cols, "PrevProfile")
+        .or_else(|| col_trimmed(row, cols, "PrevProxy"))
+        .or_else(|| jstr(&pe, &["PrevProxy", "PrevProfile"]));
+    p.next_proxy = col_trimmed(row, cols, "NextProfile")
+        .or_else(|| col_trimmed(row, cols, "NextProxy"))
+        .or_else(|| jstr(&pe, &["NextProxy", "NextProfile"]));
 
     p.assign_id();
     Ok(RawProfile {
@@ -1077,7 +1190,7 @@ CREATE TABLE IF NOT EXISTS "ProfileItem" (
                 (
                     "ProtoExtra",
                     t(
-                        r#"{"WgPublicKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","WgPresharedKey":"","WgInterfaceAddress":"172.16.0.2/32,fd00::2/128","WgReserved":"1,2,3","WgMtu":"1420"}"#,
+                        r#"{"WgPublicKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","WgPresharedKey":"","WgInterfaceAddress":"172.16.0.2/32,fd00::2/128","WgReserved":"1,2,3","WgMtu":"1420","WgDns":"1.1.1.1, 2606:4700:4700::1111"}"#,
                     ),
                 ),
             ],
@@ -1354,6 +1467,7 @@ CREATE TABLE IF NOT EXISTS "ProfileItem" (
         assert_eq!(wg.local_address, vec!["172.16.0.2/32", "fd00::2/128"]);
         assert_eq!(wg.reserved, vec![1, 2, 3]);
         assert_eq!(wg.mtu, Some(1420));
+        assert_eq!(wg.dns, vec!["1.1.1.1", "2606:4700:4700::1111"]);
         assert_eq!(wg.network, "udp");
 
         let http = by_remarks("HTTP Node");
@@ -1382,6 +1496,98 @@ CREATE TABLE IF NOT EXISTS "ProfileItem" (
         assert_eq!(malformed.encryption.as_deref(), Some("auto"));
         assert_eq!(malformed.network, "tcp");
         assert_eq!(malformed.sub_id.as_deref(), Some(local.id.as_str()));
+    }
+
+    #[test]
+    fn fixture_maps_naive_masque_tuic_and_custom_config() {
+        let fx = build_fixture();
+        {
+            let conn = Connection::open(&fx.db).unwrap();
+            insert_profile(
+                &conn,
+                "n1",
+                &[
+                    ("ConfigType", Value::Integer(12)),
+                    ("Subid", t("sub-local")),
+                    ("Remarks", t("Naive Node")),
+                    ("Address", t("naive.example.net")),
+                    ("Port", Value::Integer(443)),
+                    ("Username", t("naive-user")),
+                    ("Password", t("naive-pass")),
+                    ("Sni", t("naive.example.net")),
+                ],
+            );
+            insert_profile(
+                &conn,
+                "m1",
+                &[
+                    ("ConfigType", Value::Integer(13)),
+                    ("Subid", t("sub-local")),
+                    ("Remarks", t("MASQUE Node")),
+                    ("Address", t("masque.example.net")),
+                    ("Port", Value::Integer(443)),
+                    ("Username", t("masque-user")),
+                    ("Password", t("masque-pass")),
+                    ("Sni", t("masque.example.net")),
+                ],
+            );
+            insert_profile(
+                &conn,
+                "t1",
+                &[
+                    ("ConfigType", Value::Integer(8)),
+                    ("Subid", t("sub-local")),
+                    ("Remarks", t("TUIC Node")),
+                    ("Address", t("tuic.example.net")),
+                    ("Port", Value::Integer(443)),
+                    ("Password", t(UUID)),
+                    ("Username", t(UUID2)),
+                ],
+            );
+            let custom = r#"{"outbounds":[{"type":"socks","tag":"proxy","server":"203.0.113.77","server_port":1080}]}"#;
+            insert_profile(
+                &conn,
+                "c1",
+                &[
+                    ("ConfigType", Value::Integer(2)),
+                    ("Subid", t("sub-local")),
+                    ("Remarks", t("Custom Node")),
+                    ("Extra", t(custom)),
+                ],
+            );
+        }
+        let result = read_v2rayn(&fx.db).unwrap();
+        let by_remarks = |name: &str| {
+            result
+                .profiles
+                .iter()
+                .find(|p| p.remarks == name)
+                .unwrap_or_else(|| panic!("missing profile {name}"))
+        };
+        let naive = by_remarks("Naive Node");
+        assert_eq!(naive.protocol, Protocol::Naive);
+        assert_eq!(naive.username.as_deref(), Some("naive-user"));
+        assert_eq!(naive.password.as_deref(), Some("naive-pass"));
+        assert_eq!(naive.tls, TlsMode::Tls);
+        assert!(sing_box_supported(naive).is_ok());
+
+        let masque = by_remarks("MASQUE Node");
+        assert_eq!(masque.protocol, Protocol::Masque);
+        assert_eq!(masque.network, "quic");
+        assert_eq!(masque.tls, TlsMode::Tls);
+        assert!(!is_connectable(masque));
+
+        let tuic = by_remarks("TUIC Node");
+        assert_eq!(tuic.protocol, Protocol::Tuic);
+        assert_eq!(tuic.password.as_deref(), Some(UUID));
+        assert_eq!(tuic.network, "quic");
+
+        let custom = by_remarks("Custom Node");
+        assert_eq!(custom.protocol, Protocol::Custom);
+        assert!(custom.raw_config.as_deref().unwrap().contains("outbounds"));
+        assert_eq!(custom.address, "203.0.113.77");
+        assert_eq!(custom.port, 1080);
+        assert!(is_connectable(custom));
     }
 
     #[test]
@@ -1706,6 +1912,8 @@ CREATE TABLE IF NOT EXISTS "ProfileItem" (
                         SubError::HttpStatus(_) => "HttpStatus",
                         SubError::TooLarge(_) => "TooLarge",
                         SubError::UnsupportedFormat(_) => "UnsupportedFormat",
+                        SubError::InvalidHeaders(_) => "InvalidHeaders",
+                        SubError::Convert(_) => "Convert",
                     };
                     *fetch_errors.entry(kind).or_default() += 1;
                     continue;

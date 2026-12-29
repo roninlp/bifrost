@@ -5,21 +5,28 @@
 //! changes. `--scene demo*` runs entirely from built-in synthetic data.
 
 mod demo;
+mod i18n;
 mod icons;
 mod scenes;
+mod server_form;
 mod state;
 mod theme;
 mod views;
 
-use rune::{App, AppSpec, Key, KeyEvent, Tx};
+use rune::{App, AppSpec, CloseResponse, Key, KeyEvent, Tx};
 
-use crate::state::{Dialog, Page, State};
+use crate::state::{Dialog, State};
 
 fn main() {
     rune::set_app_id("dev.bifrost.app");
     let headless = rune::is_headless();
-    if !headless && !rune::single_instance("dev.bifrost.app") {
-        return;
+    if !headless && !state::demo_scene_requested() {
+        let tray = bifrost_core::load_state(&bifrost_core::default_config_dir())
+            .settings
+            .tray;
+        if tray.single_instance && !rune::single_instance("dev.bifrost.app") {
+            return;
+        }
     }
 
     let app = App::new(AppSpec {
@@ -30,9 +37,25 @@ fn main() {
         scenes: scenes::SCENES,
         fonts: rune_theme_opencode::FONTS,
         families: rune_theme_opencode::FAMILIES,
-        ..AppSpec::new("Bifrost", (1220.0, 800.0), State::new, views::view)
+        ..AppSpec::new("Bifrost", state::initial_window_size(), State::new, views::view)
     })
-    .on_close(|state: &mut State, _tx: &mut Tx| state.shutdown());
+    .on_quit(|state: &mut State, _tx: &mut Tx| state.shutdown())
+    .on_close_request(|state: &mut State, _tx: &mut Tx| {
+        if state.hide_to_tray() {
+            CloseResponse::Defer
+        } else {
+            CloseResponse::Close
+        }
+    })
+    .on_reopen(|state: &mut State, _has_visible: bool, _tx: &mut Tx| {
+        state.show_window();
+        true
+    });
+    let handle = app.handle();
+    let attach = handle.clone();
+    handle.update(move |state: &mut State, _tx: &mut Tx| {
+        state.attach_handle(attach.clone());
+    });
     app.run();
 }
 
@@ -41,33 +64,14 @@ fn setup(state: &mut State, wake: rune::Waker) {
 }
 
 fn poll(state: &mut State, clock: f64, tx: &mut Tx) -> bool {
-    let changed = state.poll(clock);
+    let mut changed = state.poll(clock);
+    changed |= state.sync_desktop(tx);
     if let Some(delay) = state.tick_delay() {
         // Fast ticks while something is starting, busy or showing local toasts; a relaxed tick
         // while connected or while backend notices are visible; no wake at all when idle.
         tx.wake_after(delay);
     }
     changed
-}
-
-fn is_shortcut(event: &KeyEvent, c: char) -> bool {
-    if event.is_command(c) {
-        return true;
-    }
-    let primary = if cfg!(target_os = "macos") {
-        event.mods.cmd
-    } else {
-        event.mods.ctrl
-    };
-    if !primary || event.mods.alt {
-        return false;
-    }
-    let lower = c.to_ascii_lowercase().to_string();
-    match &event.key {
-        Key::Text(t) => t.eq_ignore_ascii_case(&lower),
-        Key::Command(k) => *k == c.to_ascii_lowercase(),
-        _ => false,
-    }
 }
 
 fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
@@ -84,6 +88,10 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             state.search.clear();
             return true;
         }
+        if !state.regex_input.text.is_empty() || state.has_regex_filter() {
+            state.clear_regex_filter();
+            return true;
+        }
         return false;
     }
     if event.key == Key::Enter
@@ -95,8 +103,21 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         state.confirm_delete();
         return true;
     }
-    if is_shortcut(event, 'f') && state.dialog == Dialog::None && state.page == Page::Connections {
-        tx.focus("search", true);
+    if event.key == Key::Enter && matches!(state.dialog, Dialog::RenameProfile(_)) {
+        state.submit_rename_profile();
+        return true;
+    }
+    if event.key == Key::Enter && state.dialog == Dialog::ConfirmRestore {
+        state.confirm_restore();
+        return true;
+    }
+    if event.key == Key::Enter && state.dialog == Dialog::ConfirmReset {
+        state.confirm_reset();
+        return true;
+    }
+    // In-app shortcuts (Ctrl/Cmd+E multi-test analogue, search, connect toggle,
+    // cycle server, system proxy/TUN, routing/DNS/logs/live views, help).
+    if state.handle_in_app_hotkey(event, tx) {
         return true;
     }
     false

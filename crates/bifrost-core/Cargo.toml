@@ -14,3 +14,7 @@ url = { workspace = true }
 thiserror = { workspace = true }
 reqwest = { workspace = true }
 rusqlite = { workspace = true }
+regex = { workspace = true }
+qrcodegen = { workspace = true }
+rqrr = { workspace = true }
+image = { workspace = true }

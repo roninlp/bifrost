@@ -5,13 +5,103 @@
 //! reserved for the ember brand mark, the active-connection indicator and tiny semantic dots or
 //! plain coloured latency/status text.
 
+use std::cell::{Cell, RefCell};
+
 use bifrost_core::{NoticeKind, Protocol};
-use rune::{Color, TextStyle};
+use rune::{Color, Family, TextStyle};
 use rune_kit::Kit;
 
-/// The OpenCode kit for the given appearance (cached inside `rune_theme_opencode`).
-pub fn kit(dark: bool) -> &'static Kit {
-    rune_theme_opencode::kit(dark)
+thread_local! {
+    static FONT_SCALE: Cell<f32> = const { Cell::new(1.0) };
+    static FONT_FAMILY: RefCell<&'static str> = const { RefCell::new("Inter") };
+}
+
+/// Set the active typography preferences for this frame (called from the root view).
+pub fn set_typography(scale_percent: u16, family: &str) {
+    let scale = (scale_percent.clamp(85, 140) as f32) / 100.0;
+    FONT_SCALE.with(|s| s.set(scale));
+    let fam: &'static str = match family.trim() {
+        "IBM Plex Mono" => "IBM Plex Mono",
+        "System" | "" => "System",
+        _ => "Inter",
+    };
+    FONT_FAMILY.with(|f| *f.borrow_mut() = fam);
+}
+
+fn sans_family() -> Family {
+    FONT_FAMILY.with(|f| match *f.borrow() {
+        "IBM Plex Mono" => Family::Mono,
+        "System" => Family::try_intern("system-ui").unwrap_or(Family::Sans),
+        _ => Family::Sans,
+    })
+}
+
+fn mono_family() -> Family {
+    FONT_FAMILY.with(|f| match *f.borrow() {
+        "System" => Family::SystemMono,
+        _ => Family::Mono,
+    })
+}
+
+fn scaled(size: f32) -> f32 {
+    let s = FONT_SCALE.with(|s| s.get());
+    (size * s * 2.0).round() / 2.0
+}
+
+/// The OpenCode kit with an optional safe accent preset override. The default preset returns
+/// the unmodified cached kit.
+pub fn kit_for(dark: bool, accent: &str) -> Kit {
+    let base = rune_theme_opencode::kit(dark);
+    let mut k = base.clone();
+    if let Some((scale_name, step)) = match accent.trim().to_ascii_lowercase().as_str() {
+        "ember" => Some(("ember", 9)),
+        "teal" => Some(("cyan", 9)),
+        "violet" => Some(("purple", 9)),
+        "green" => Some(("apple", 9)),
+        "amber" => Some(("amber", 9)),
+        "rose" => Some(("coral", 9)),
+        _ => None,
+    } {
+        let accent_color = rune_theme_opencode::scale(scale_name, dark, step);
+        k.c.bg_accent = accent_color;
+        k.c.text_accent = accent_color;
+        k.c.icon_accent = accent_color;
+        k.c.border_active = accent_color;
+        k.c.border_focus = accent_color;
+        k.c.submit_hover = accent_color;
+    }
+    let scale = FONT_SCALE.with(|s| s.get());
+    let sans = sans_family();
+    let mono = mono_family();
+    if (scale - 1.0).abs() > 0.001 || sans != Family::Sans || mono != Family::Mono {
+        let ty = &mut k.ty;
+        ty.ui = scale_style(ty.ui, scale, sans);
+        ty.ui_medium = scale_style(ty.ui_medium, scale, sans);
+        ty.ui_compact = scale_style(ty.ui_compact, scale, sans);
+        ty.small = scale_style(ty.small, scale, sans);
+        ty.small_medium = scale_style(ty.small_medium, scale, sans);
+        ty.body = scale_style(ty.body, scale, sans);
+        ty.body_medium = scale_style(ty.body_medium, scale, sans);
+        ty.text_small = scale_style(ty.text_small, scale, sans);
+        ty.text_small_medium = scale_style(ty.text_small_medium, scale, sans);
+        ty.text_xsmall = scale_style(ty.text_xsmall, scale, sans);
+        ty.text_xsmall_medium = scale_style(ty.text_xsmall_medium, scale, sans);
+        ty.mono = scale_style(ty.mono, scale, mono);
+    }
+    k
+}
+
+fn scale_style(st: TextStyle, scale: f32, family: Family) -> TextStyle {
+    TextStyle {
+        size: (st.size * scale * 2.0).round() / 2.0,
+        line_height: if st.line_height > 0.0 {
+            (st.line_height * scale).ceil()
+        } else {
+            0.0
+        },
+        family,
+        ..st
+    }
 }
 
 /// OpenCode's ember brand colour (step 9) for the current appearance.
@@ -21,18 +111,24 @@ pub fn brand(dark: bool) -> Color {
 
 /// Inter text style with an explicit line height and OpenCode-style tracking.
 pub fn sans(size: f32, weight: f32) -> TextStyle {
+    let size = scaled(size);
     TextStyle::new(size, weight)
+        .family(sans_family())
         .lh((size * 1.45).ceil())
         .tracking(if size >= 12.0 { -0.04 } else { 0.05 })
 }
 
 /// IBM Plex Mono text style (tabular metadata, addresses, latency, speeds).
 pub fn mono(size: f32, weight: f32) -> TextStyle {
-    TextStyle::new(size, weight).mono().lh((size * 1.45).ceil())
+    let size = scaled(size);
+    TextStyle::new(size, weight)
+        .family(mono_family())
+        .lh((size * 1.45).ceil())
 }
 
 /// Small tracked uppercase section label ("GROUPS", "ENDPOINT", …).
 pub fn caps(size: f32) -> TextStyle {
+    let size = scaled(size);
     TextStyle::new(size, 560.0)
         .lh((size * 1.4).ceil())
         .tracking(0.55)
@@ -54,6 +150,7 @@ pub fn protocol_tag(p: Protocol) -> &'static str {
         Protocol::Socks => "SOCKS",
         Protocol::Http => "HTTP",
         Protocol::Naive => "NAIVE",
+        Protocol::Masque => "MASQUE",
         Protocol::Custom => "CUSTOM",
     }
 }

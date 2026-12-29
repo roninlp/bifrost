@@ -177,6 +177,8 @@ mod tests {
             },
             active_id: Some("p0123456789abcdef".into()),
             selected_id: None,
+            policy_groups: Vec::new(),
+            stats: Default::default(),
         }
     }
 

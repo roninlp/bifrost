@@ -8,7 +8,9 @@ use crate::link::{
     LinkError, decode_base64_bytes, decode_base64_string, leading_u32, normalize_cidr,
     normalize_network, parse_links, parse_reserved, parse_u16_text, pct_decode, split_alpn,
 };
-use crate::model::{Profile, Protocol, SubUsage, TlsMode, now_unix};
+use crate::model::{
+    Profile, Protocol, SubUsage, TlsMode, now_unix, parse_subscription_url_list,
+};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use std::time::Duration;
 
@@ -24,6 +26,168 @@ pub enum SubError {
     TooLarge(usize),
     #[error("unsupported subscription format: {0}")]
     UnsupportedFormat(String),
+    #[error("invalid subscription headers: {0}")]
+    InvalidHeaders(String),
+    #[error("subscription conversion failed: {0}")]
+    Convert(String),
+}
+
+/// Conversion targets accepted from v2rayN `SubConvertTargets` plus sing-box.
+pub const CONVERT_TARGETS: &[&str] = &["", "v2ray", "clash", "mixed", "ss", "singbox"];
+
+/// Normalize a conversion target; empty means conversion is disabled.
+pub fn normalize_convert_target(raw: &str) -> Result<String, String> {
+    let key = raw.trim().to_ascii_lowercase().replace(['-', '_', ' '], "");
+    match key.as_str() {
+        "" => Ok(String::new()),
+        "v2ray" | "v2rayn" | "v2rayng" => Ok("v2ray".to_string()),
+        "clash" | "clashmeta" | "mihomo" => Ok("clash".to_string()),
+        "mixed" => Ok("mixed".to_string()),
+        "ss" | "shadowsocks" => Ok("ss".to_string()),
+        "singbox" => Ok("singbox".to_string()),
+        _ => Err(format!(
+            "Unknown convert target “{}” (use v2ray, clash, mixed, ss, singbox or leave empty).",
+            raw.trim()
+        )),
+    }
+}
+
+/// Validate the global conversion service URL template (empty is allowed = disabled).
+pub fn validate_convert_service_url(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err("Conversion service URL cannot contain spaces.".to_string());
+    }
+    let probe = trimmed.replace("{0}", "http%3A%2F%2Fexample.invalid");
+    let parsed = url::Url::parse(&probe)
+        .map_err(|e| format!("Invalid conversion service URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err("Conversion service URL must be an http(s) URL with a host.".to_string());
+    }
+    Ok(())
+}
+
+/// Validate one subscription source URL.
+pub fn validate_subscription_url(raw: &str) -> Result<(), String> {
+    let parsed = url::Url::parse(raw.trim()).map_err(|e| e.to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err("only http(s) URLs with a host are supported".to_string());
+    }
+    Ok(())
+}
+
+/// Build the conversion-service request URL for `source_url`.
+///
+/// Supports v2rayN's `https://service/sub?url={0}` template (and a plain service URL
+/// without a placeholder by appending `url=`), and appends `target=` unless the
+/// template already includes one.
+pub fn build_convert_url(
+    service_url: &str,
+    target: &str,
+    source_url: &str,
+) -> Result<String, SubError> {
+    validate_subscription_url(source_url).map_err(SubError::InvalidUrl)?;
+    let target = normalize_convert_target(target).map_err(SubError::Convert)?;
+    let service = service_url.trim();
+    if service.is_empty() {
+        return Err(SubError::Convert(
+            "No subscription conversion service URL is configured".to_string(),
+        ));
+    }
+    validate_convert_service_url(service).map_err(SubError::Convert)?;
+    let encode_param = |value: &str| -> String {
+        url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+    };
+    let encoded_source = encode_param(source_url.trim());
+    let mut url = if service.contains("{0}") {
+        service.replace("{0}", &encoded_source)
+    } else if service.contains("url=") {
+        service.to_string()
+    } else {
+        let sep = if service.contains('?') { '&' } else { '?' };
+        format!("{service}{sep}url={encoded_source}")
+    };
+    if !target.is_empty() && !url.contains("target=") {
+        let sep = if url.contains('?') { '&' } else { '?' };
+        url.push(sep);
+        url.push_str("target=");
+        url.push_str(&encode_param(&target));
+    }
+    let parsed = url::Url::parse(&url).map_err(|e| SubError::Convert(e.to_string()))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(SubError::Convert(
+            "conversion service URL must be an http(s) URL with a host".to_string(),
+        ));
+    }
+    Ok(url)
+}
+
+/// Parse extra HTTP headers JSON (a JSON object of string/number/bool values).
+/// Returns validated `(name, value)` pairs; empty input yields an empty list.
+pub fn parse_extra_headers_json(raw: &str) -> Result<Vec<(String, String)>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let value: JsonValue = serde_json::from_str(trimmed)
+        .map_err(|e| format!("invalid JSON: {e}"))?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "headers must be a JSON object like {\"X-Header\":\"value\"}".to_string())?;
+    let mut out = Vec::new();
+    for (name, val) in obj {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("header name cannot be empty".to_string());
+        }
+        reqwest::header::HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| format!("invalid header name “{name}”"))?;
+        let text = match val {
+            JsonValue::String(s) => s.clone(),
+            JsonValue::Number(n) => n.to_string(),
+            JsonValue::Bool(b) => b.to_string(),
+            JsonValue::Null => String::new(),
+            _ => {
+                return Err(format!(
+                    "header “{name}” must be a string, number, boolean or null"
+                ));
+            }
+        };
+        reqwest::header::HeaderValue::from_str(&text)
+            .map_err(|_| format!("invalid value for header “{name}”"))?;
+        out.push((name.to_string(), text));
+    }
+    Ok(out)
+}
+
+/// Options for fetching a subscription: per-sub overrides, proxy and conversion.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubFetchOptions {
+    /// Effective User-Agent (empty falls back to the default v2rayN string).
+    pub user_agent: String,
+    /// Extra headers JSON; values override the defaults (Accept/User-Agent).
+    pub headers_json: String,
+    /// Optional local HTTP proxy URL (`http://127.0.0.1:<mixed port>`).
+    pub proxy_url: Option<String>,
+    /// Global conversion service URL template; empty disables conversion.
+    pub convert_url: String,
+    /// Per-sub conversion target; empty disables conversion.
+    pub convert_target: String,
+}
+
+/// Split and validate a URL list, returning the normalized URLs.
+pub fn parse_and_validate_urls(text: &str) -> Result<Vec<String>, String> {
+    let urls = parse_subscription_url_list(text);
+    if urls.is_empty() {
+        return Err("Enter at least one subscription URL.".to_string());
+    }
+    for u in &urls {
+        validate_subscription_url(u).map_err(|e| format!("Invalid subscription URL “{u}”: {e}"))?;
+    }
+    Ok(urls)
 }
 
 /// Result of fetching a subscription URL.
@@ -335,26 +499,79 @@ where
 
 /// Fetch a subscription URL with a 20 s timeout and redirects enabled.
 pub fn fetch_subscription(url: &str, user_agent: &str) -> Result<FetchedSubscription, SubError> {
-    let parsed = url::Url::parse(url.trim()).map_err(|e| SubError::InvalidUrl(e.to_string()))?;
+    fetch_subscription_with_options(
+        url,
+        &SubFetchOptions {
+            user_agent: user_agent.to_string(),
+            ..SubFetchOptions::default()
+        },
+    )
+}
+
+/// Fetch a subscription with per-subscription overrides, optional local proxy and
+/// optional conversion service. Defaults preserve the plain/Base64/Clash behaviour.
+pub fn fetch_subscription_with_options(
+    url: &str,
+    options: &SubFetchOptions,
+) -> Result<FetchedSubscription, SubError> {
+    let source_url = url.trim();
+    validate_subscription_url(source_url).map_err(SubError::InvalidUrl)?;
+    let extra_headers =
+        parse_extra_headers_json(&options.headers_json).map_err(SubError::InvalidHeaders)?;
+
+    let request_url = if options.convert_target.trim().is_empty() {
+        source_url.to_string()
+    } else {
+        build_convert_url(&options.convert_url, &options.convert_target, source_url)?
+    };
+    let parsed = url::Url::parse(&request_url).map_err(|e| SubError::InvalidUrl(e.to_string()))?;
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
         return Err(SubError::InvalidUrl(
             "only http(s) URLs with a host are supported".to_string(),
         ));
     }
-    let ua = if user_agent.trim().is_empty() {
+
+    let ua = if options.user_agent.trim().is_empty() {
         "v2rayN/7.25.6"
     } else {
-        user_agent.trim()
+        options.user_agent.trim()
     };
-    let client = reqwest::blocking::Client::builder()
+    let mut builder = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::limited(10))
-        .user_agent(ua)
-        .build()
-        .map_err(SubError::Request)?;
+        .redirect(reqwest::redirect::Policy::limited(10));
+    if let Some(proxy_url) = options
+        .proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        // Disable environment/system proxies, then add the explicit local mixed proxy.
+        builder = builder.no_proxy();
+        let proxy = reqwest::Proxy::all(proxy_url).map_err(SubError::Request)?;
+        builder = builder.proxy(proxy);
+    }
+    let client = builder.build().map_err(SubError::Request)?;
+
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::ACCEPT,
+        reqwest::header::HeaderValue::from_static("*/*"),
+    );
+    if let Ok(value) = reqwest::header::HeaderValue::from_str(ua) {
+        headers.insert(reqwest::header::USER_AGENT, value);
+    }
+    // Extra headers override the defaults above (including User-Agent and Accept).
+    for (name, value) in &extra_headers {
+        let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| SubError::InvalidHeaders(format!("invalid header name “{name}”")))?;
+        let value = reqwest::header::HeaderValue::from_str(value)
+            .map_err(|_| SubError::InvalidHeaders(format!("invalid value for header “{name}”")))?;
+        headers.insert(name, value);
+    }
+
     let response = client
         .get(parsed)
-        .header(reqwest::header::ACCEPT, "*/*")
+        .headers(headers)
         .send()
         .map_err(SubError::Request)?;
     let status = response.status();
@@ -1097,6 +1314,8 @@ fn parse_clash_profile(item: &Yaml) -> Result<Profile, LinkError> {
             "anytls" => Protocol::AnyTls,
             "socks" | "socks5" | "socks5h" => Protocol::Socks,
             "http" | "https" => Protocol::Http,
+            "naive" | "naiveproxy" => Protocol::Naive,
+            "masque" => Protocol::Masque,
             other => {
                 return Err(LinkError::UnsupportedFormat(format!(
                     "Clash proxy type not supported: {other}"
@@ -1302,6 +1521,23 @@ fn parse_clash_profile(item: &Yaml) -> Result<Profile, LinkError> {
                 Some(map_str(item, &["password"]).ok_or(LinkError::MissingField("password"))?);
             p.tls = TlsMode::Tls;
             p.network = "tcp".to_string();
+        }
+        Protocol::Naive => {
+            p.password =
+                Some(map_str(item, &["password"]).ok_or(LinkError::MissingField("password"))?);
+            p.username = map_str(item, &["username", "user"]);
+            p.tls = TlsMode::Tls;
+            p.network = if network == "quic" {
+                "quic".to_string()
+            } else {
+                "tcp".to_string()
+            };
+        }
+        Protocol::Masque => {
+            p.username = map_str(item, &["username", "user"]);
+            p.password = map_str(item, &["password", "token"]);
+            p.tls = TlsMode::Tls;
+            p.network = "quic".to_string();
         }
         Protocol::Socks => {
             p.username = map_str(item, &["username", "user"]);
@@ -1854,5 +2090,139 @@ proxies:
             fetch_subscription("http://", "ua"),
             Err(SubError::InvalidUrl(_))
         ));
+    }
+
+    #[test]
+    fn url_list_parsing_and_subscription_all_urls() {
+        let urls = parse_subscription_url_list(
+            "https://a.example/1, https://b.example/2\nhttps://a.example/1\r\nhttps://c.example/3",
+        );
+        assert_eq!(
+            urls,
+            vec![
+                "https://a.example/1",
+                "https://b.example/2",
+                "https://c.example/3"
+            ]
+        );
+        let mut sub = crate::model::Subscription::remote("S", "https://a.example/1");
+        sub.extra_urls = vec![
+            "https://b.example/2".into(),
+            "https://c.example/3,https://d.example/4".into(),
+        ];
+        assert_eq!(sub.all_urls().len(), 4);
+        assert_eq!(
+            sub.urls_text(),
+            "https://a.example/1\nhttps://b.example/2\nhttps://c.example/3\nhttps://d.example/4"
+        );
+        let local = crate::model::Subscription::local("Local");
+        assert!(local.all_urls().is_empty());
+        assert!(parse_and_validate_urls("ftp://bad, https://ok.example").is_err());
+        assert!(parse_and_validate_urls("  , \n ").is_err());
+        assert_eq!(
+            parse_and_validate_urls("https://ok.example/a, https://ok2.example/b").unwrap(),
+            vec!["https://ok.example/a", "https://ok2.example/b"]
+        );
+    }
+
+    #[test]
+    fn headers_json_validation_and_override_pairs() {
+        assert!(parse_extra_headers_json("").unwrap().is_empty());
+        let pairs = parse_extra_headers_json(
+            r#"{"X-Token":"abc","User-Agent":"UA/2","X-Count":3,"X-Flag":true}"#,
+        )
+        .unwrap();
+        assert!(pairs.contains(&("X-Token".into(), "abc".into())));
+        assert!(pairs.contains(&("User-Agent".into(), "UA/2".into())));
+        assert!(pairs.contains(&("X-Count".into(), "3".into())));
+        assert!(pairs.contains(&("X-Flag".into(), "true".into())));
+        assert!(parse_extra_headers_json("[1,2]").is_err());
+        assert!(parse_extra_headers_json("{not json").is_err());
+        assert!(parse_extra_headers_json(r#"{"Bad Name":"x"}"#).is_err());
+        assert!(parse_extra_headers_json(r#"{"X-Test":{"nested":1}}"#).is_err());
+        assert!(parse_extra_headers_json(r#"{"X-Test":"line\r\nbreak"}"#).is_err());
+    }
+
+    #[test]
+    fn convert_target_and_url_construction() {
+        assert_eq!(normalize_convert_target("").unwrap(), "");
+        assert_eq!(normalize_convert_target("v2rayN").unwrap(), "v2ray");
+        assert_eq!(normalize_convert_target("Clash").unwrap(), "clash");
+        assert_eq!(normalize_convert_target("sing-box").unwrap(), "singbox");
+        assert!(normalize_convert_target("unknown").is_err());
+
+        let url = build_convert_url(
+            "https://sub.example.net/sub?url={0}",
+            "clash",
+            "https://origin.example.net/link?token=1",
+        )
+        .unwrap();
+        assert_eq!(
+            url,
+            "https://sub.example.net/sub?url=https%3A%2F%2Forigin.example.net%2Flink%3Ftoken%3D1&target=clash"
+        );
+        // Existing target= in template is respected.
+        let url = build_convert_url(
+            "https://sub.example.net/sub?target=singbox&url={0}",
+            "clash",
+            "https://origin.example.net/link",
+        )
+        .unwrap();
+        assert!(url.contains("target=singbox") && !url.contains("target=clash"));
+        // Plain service URL without placeholder gets url= appended.
+        let url = build_convert_url(
+            "https://sub.example.net/sub",
+            "v2ray",
+            "https://origin.example.net/link",
+        )
+        .unwrap();
+        assert_eq!(
+            url,
+            "https://sub.example.net/sub?url=https%3A%2F%2Forigin.example.net%2Flink&target=v2ray"
+        );
+        // No target => no target param.
+        let url = build_convert_url(
+            "https://sub.example.net/sub?url={0}",
+            "",
+            "https://origin.example.net/link",
+        )
+        .unwrap();
+        assert!(!url.contains("target="));
+        assert!(build_convert_url("", "clash", "https://origin.example.net/link").is_err());
+        assert!(build_convert_url("ftp://sub.example.net/sub", "clash", "https://origin.example.net/link").is_err());
+        assert!(validate_convert_service_url("").is_ok());
+        assert!(validate_convert_service_url("https://sub.example.net/sub?url={0}").is_ok());
+        assert!(validate_convert_service_url("not a url").is_err());
+        assert!(validate_convert_service_url("ftp://sub.example.net/sub").is_err());
+    }
+
+    #[test]
+    fn old_subscription_json_loads_with_new_defaults() {
+        let old = r#"{
+            "id": "s-old",
+            "name": "Legacy",
+            "url": "https://legacy.example/sub",
+            "kind": "remote",
+            "enabled": true,
+            "sort": 2
+        }"#;
+        let sub: crate::model::Subscription = serde_json::from_str(old).unwrap();
+        assert_eq!(sub.name, "Legacy");
+        assert!(sub.extra_urls.is_empty());
+        assert!(sub.user_agent.is_empty());
+        assert!(sub.filter.is_empty());
+        assert!(sub.convert_target.is_empty());
+        assert!(sub.memo.is_empty());
+        assert!(sub.headers_json.is_empty());
+        assert_eq!(sub.pre_resolve_domains, None);
+        assert!(!sub.collapsed);
+        assert_eq!(sub.all_urls(), vec!["https://legacy.example/sub"]);
+        assert!(sub.effective_pre_resolve(true));
+        assert!(!sub.effective_pre_resolve(false));
+        let custom = crate::model::Subscription {
+            pre_resolve_domains: Some(false),
+            ..sub
+        };
+        assert!(!custom.effective_pre_resolve(true));
     }
 }

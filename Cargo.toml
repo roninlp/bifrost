@@ -19,6 +19,10 @@ url = "2"
 thiserror = "2"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
+regex = "1"
+qrcodegen = "1.8"
+rqrr = { version = "0.11", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 
 # Rune is pre-release and is not published to crates.io. Every crate in the
 # graph pins the same `dev` revision (`dev` is never rewritten).

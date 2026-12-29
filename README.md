@@ -45,32 +45,167 @@ the app icon is `crates/bifrost/assets/icon.{svg,png,ico}`.
   connection it contains. Plain link lists, base64 (standard or URL-safe, padded or not) and
   Clash `proxies:` YAML are supported. `subscription-userinfo`, `profile-title` and
   `profile-update-interval` headers populate the usage bar, expiry, name and refresh interval.
-  Subscriptions can be updated individually or all at once, renamed or removed; optional
-  auto-update runs in the background.
+  Each subscription has an **Edit subscription** dialog for remarks, one or more URLs
+  (comma/newline-separated, fetched and merged), enabled-for-updates toggle, sort order,
+  per-subscription User-Agent, remarks regex filter, convert target, memo, extra HTTP headers
+  JSON and a pre-resolve override. Optional subscription conversion service (with `{0}`
+  template and `target=`) and update-via-local-proxy (with clean failure when disconnected)
+  live in Settings; updates can run for one group or all selected/enabled groups, share/export
+  links or Base64 lists, reorder groups, and collapse/expand groups persistently. Optional
+  auto-update runs in the background and honours enabled/selected groups.
 - **Import without a URL** — paste share links into a local group (`Add ▾ → Import links…`),
-  or import everything from an existing v2rayN install (`Import from v2rayN`, read-only on
-  v2rayN's `guiNDB.db`).
+  one-click import share links from the clipboard (`Add ▾ → Import from clipboard`), scan a QR
+  code from an image file or a clipboard screenshot (`Add ▾ → Scan QR image…` / `Scan QR from
+  clipboard`, pure-Rust decoder), or import everything from an existing v2rayN install
+  (`Import from v2rayN`, read-only on v2rayN's `guiNDB.db`). Interactive full-screen capture is
+  not implemented; copy a screenshot to the clipboard or pick an image file.
+- **Sharing & export** — the Share modal shows a QR code for any connection share link or
+  subscription URL (pure-Rust QR encoder) with copy link / copy Base64 actions. The Export
+  dialog covers selected connections, a single inspector profile, a subscription group or all
+  profiles as plain share links, a Base64-encoded link list, v2rayN internal `v2rayn://` URIs
+  (best-effort `ProfileItem` JSON, ConfigVersion 4) or the full client config JSON
+  (clipboard + private file via file picker or path input).
+- **Backup & restore** — Settings (or the sidebar database button) opens **Backup & restore**:
+  save/validate local backup files containing profiles, subscriptions, settings and policy
+  groups (versioned envelope, 0600 files) and restore with confirmation using safe Merge
+  (default, additive, keeps current settings) or Replace (overwrites state, stops the core).
+  Remote backup/restore uses **WebDAV** (URL, username, password, directory stored in local
+  settings; connection test via MKCOL + probe PUT/DELETE; PUT/GET of `bifrost-backup.json` with
+  a 20 s timeout and background worker; credentials never logged). Settings → Data also has
+  **Open folder** for the config directory and **Reset configuration…** with confirmation.
 - **Protocols**
   - Sing-box pool: VLESS (Reality, XTLS-Vision, TLS, WS, gRPC, HTTPUpgrade, HTTP), VMess,
     Trojan, Shadowsocks (incl. `obfs-local` / `v2ray-plugin`), Hysteria2 (incl. Salamander
-    obfs and port hopping), TUIC, WireGuard, AnyTLS, SOCKS5, HTTP.
+    obfs and port hopping), TUIC, WireGuard, AnyTLS, Naive, SOCKS5, HTTP.
   - Xray engine: VLESS Encryption (`mlkem768x25519plus…`), XHTTP / SplitHTTP and
     plain-TCP-header transports (Xray 26).
+  - Custom full JSON configs (Xray or sing-box) imported as profiles and run with the matching
+    core; optional JSON config templates merged into generated configs; policy groups and
+    proxy-chain detours.
   - Parsed and shown but not connectable with the bundled cores: ShadowsocksR, Hysteria v1,
-    Naive, custom protocols.
-- **Connections** — searchable, filterable by subscription, protocol monochrome tags, latency
-  readout per row, inspector with transport/security details, copy-link, delete, and
-  one-click connect / disconnect. Double-click a row to connect.
-- **Latency tests** — direct TCP handshake test for any selection, and a *real* delay test
-  that requests the test URL through each connection using transient sing-box/Xray instances.
-  Real tests never disturb the active connection.
+    MASQUE (use a custom full config or a compatible core for these), custom protocols.
+- **Connections** — searchable, filterable by subscription, live remarks regex filter bar
+  (Enter to run; invalid patterns warn and fall back to literal matching), protocol monochrome
+  tags, latency readout per row, inspector with transport/security details, copy-link, delete,
+  edit/clone/rename, and one-click connect / disconnect. Double-click a row to connect.
+  Select mode adds multi-select checkboxes and batch actions (select all, TCP/real test, move to
+  group, up/down/top/bottom, export share links, delete); opt-in drag-and-drop sorting reorders
+  rows. A **View** dialog configures built-in columns (Protocol, Remarks, Address, Port, Network,
+  Security, Subscription, Delay, Speed, IP info, Today up/down, Total up/down), hide IP column,
+  auto-fit widths, row height (compact/standard/comfortable), vertical list or horizontal card
+  grid, drag sorting and saved window size. Custom expression columns and sticky frozen columns
+  are not implemented (frozen count is persisted only). Test menu also sorts by test result,
+  clears failed results without deleting profiles, and removes duplicates (keep older entries
+  is the default setting), insecure profiles or profiles whose test failed. The optional Speed
+  column shows download-test results (or live speed for the active connection) with
+  Testing/Timeout/Failed states.
+- **Manual servers** — Add ▾ → Add server opens an Add/Edit dialog covering VLESS, VMess, Trojan,
+  Shadowsocks, SOCKS, HTTP, Hysteria2, TUIC, WireGuard, AnyTLS, Naive, MASQUE and Custom full
+  JSON configs, with protocol-specific credentials, transport/security fields, group, core
+  override and advanced fields. MASQUE profiles are stored/listed and connect via a Custom config
+  or compatible core. Cloning, group moves, reordering and remarks edits are available from the
+  inspector and backend APIs.
+- **Per-profile traffic statistics & IP info** — optional per-profile today/total up/down
+  counters accumulated from sing-box Clash `/connections` chains (shown in the inspector and
+  optional list columns; Clear statistics resets all), plus an explicit inspector **Look up IP**
+  action using the configurable IP API URL (country/ASN/IP through the active local proxy;
+  nothing is queried automatically).
+- **Latency, speed & UDP tests** — direct TCP handshake test for any selection, a *real* delay
+  test that requests the test URL (or optional fast real-ping URL) through each connection
+  using transient sing-box/Xray instances, a **download speed test** (configurable URL,
+  timeout, page size; per-profile `SpeedState` result with timeout/failure states), and a
+  **UDP delay test** to `ntp:pool.ntp.org` or `host:port` through each connection's SOCKS5 UDP
+  relay. All probes use isolated temp configs/ports, strip TUN/extra ports/routing from the
+  probe config and never disturb the active connection. Concurrent workers are configurable
+  (`MixedConcurrencyCount` default 10 for speed/UDP, plus real/TCP concurrency settings), and
+  Settings offers Fast/Balanced/Thorough quick test presets. Test actions are in the Test
+  menu, batch bar and inspector (Speed/UDP readouts in the inspector and optional Speed
+  column). Optional auto workflow toggles run a TCP test after subscription updates,
+  auto-sort each group by result, auto-remove invalid connections, or clear failed results
+  after a test batch (all off by default).
 - **Dual-core engine** — sing-box runs one process holding every sing-box-compatible node as
   an outbound behind a `selector`, controlled through its Clash API: instant switching,
   per-node real-delay tests, live up/down speed and transfer totals. Nodes that need Xray
   (XHTTP, VLESS Encryption) are launched with Xray automatically.
-- **Local proxy** — a `mixed` inbound on `127.0.0.1:20808` speaks SOCKS5 and HTTP; copy the
-  address from the status strip. Optional system-proxy toggle for GNOME (`gsettings`).
-- **Themes** — System / Light / Dark, built on the real OpenCode design tokens
+- **Connection tuning** — Settings → Mux & TLS fragmentation / Transport & dialing covers
+  Xray and sing-box mux (protocol, concurrency, XUDP, max connections, padding), TLS
+  fragmentation (packets/lengths/delays/maxSplit, final-fragment split), mKCP (Xray),
+  gRPC timeouts/window, Happy Eyeballs, Hysteria2 bandwidth + hop interval, local
+  binding (send-through IPv4 / interface), default TLS fingerprint and User-Agent, traffic
+  sniffing with destination overrides, IPv6, sing-box cache file and import-time server
+  domain pre-resolution. Profiles can carry `transport` overrides in state JSON/API.
+- **Routing rules** — a dedicated **Routing** window (sidebar or Settings) manages the
+  persisted v2rayN-style rule list: rule types `routing` / `dns` / `all`, AND conditions for
+  domains (full, suffix, keyword, regex, geosite), IP (CIDR, geoip, Xray `ext:`), port lists
+  and ranges, network, sniffed protocol, inbound tag (`socks`, `socks2`, `socks3`, `tun`),
+  process name and source IP/port, with an outbound target of `proxy`, `direct`, `block`, a
+  profile remark or a policy group. Rules can be added/edited/deleted, reordered,
+  enabled/disabled, replaced by Default/China/Iran/Russia presets, and imported/exported as
+  text or JSON from clipboard/file/URL. Also configures the final outbound, per-core domain
+  strategies (Xray routing/freedom; sing-box router/dial strategies), `GeoSourceUrl` /
+  `SrsSourceUrl` / `RouteRulesTemplateSourceUrl` with auto-update interval and manual geo
+  update, optional second local port and LAN port, and custom sing-box rule-set / Xray rule
+  file paths.
+- **DNS** — a dedicated **DNS** window (sidebar or Settings) manages custom DNS for sing-box
+  and Xray: system/common hosts plus a `domain ip…` hosts table, Direct/Domestic, Remote and
+  Bootstrap DNS, regional Direct expected-IP validation, FakeIP (enable, global, IPv4
+  `198.18.0.0/15` and IPv6 `fc00::/18` ranges, filter domains), query controls (block AAAA,
+  binding/SVCB/HTTPS queries, serve stale, parallel query, `Strategy4Freedom` /
+  `Strategy4Proxy` / `Strategy4ProxyDial`), a Happy Eyeballs toggle sharing the existing
+  Settings tuning, and raw Xray/sing-box `dns` JSON editors with default-config import. DNS
+  rules share the Routing rule model (`dns` / `all` types) and are listed/toggled/deleted in
+  the DNS window; custom DNS is off by default.
+- **Local proxy** — a `mixed` inbound on `127.0.0.1:20808` (tag `socks`) speaks SOCKS5 and
+  HTTP; optional second local port (`socks2`) and LAN port (`socks3`) can be added in Routing;
+  copy the address from the status strip. Optional system proxy with **set / clear / leave
+  unchanged** modes, manual or PAC (URL or local file), exceptions list, not-proxy-local
+  addresses, custom proxy script, advanced protocol and automatic backends: GNOME
+  `gsettings`, KDE `kioslaverc`, macOS `networksetup` and Windows WinINET registry.
+- **TUN & system integration** — dedicated **TUN & system** window (sidebar or Settings):
+  TUN mode with `gvisor` / `system` / `mixed` stack, MTU (9000), auto route, strict route,
+  Linux auto-redirect, IPv4/IPv6 CIDRs, ICMP policy, DNS hijack/gateway/off, auto system DNS
+  to gateway, route addresses/excludes and optional platform HTTP-proxy bridge. sing-box
+  profiles emit a native sing-box 1.13 `tun` inbound; because Xray has no native TUN inbound,
+  **Xray route-only (legacy protect)** launches a companion sing-box TUN front-end that
+  forwards into the local mixed/Xray inbound. The same window controls start on boot (Linux
+  autostart desktop file, macOS LaunchAgent, Windows Run key), restart with elevated
+  privileges (pkexec / UAC / osascript), Windows UWP loopback exemption, the system tray icon
+  (hide to tray on close, auto-hide on startup, macOS Dock visibility, tray menu with show /
+  connect / server switcher / system-proxy and TUN toggles / quit) and single-instance
+  behaviour.
+- **Logs** — sidebar **Logs** modal shows the application log and a bounded tail of
+  `logs/core.log` (no secrets are written by Bifrost) with a regex filter (invalid patterns warn
+  and fall back to literal matching), auto-refresh, pause, refresh and **Clear logs** (also
+  truncates the core log). Settings → Logging & live views selects the core log level
+  (`debug` / `info` / `warn` / `error` / `none`, mapped to sing-box and Xray names) and whether
+  child core stdout/stderr is written to `logs/core.log`.
+- **Live Clash views** — sidebar **Live connections** opens Clash API views for the sing-box
+  pool: active connections (host/destination, rule, chains, upload/download, per-row close via
+  `DELETE /connections/:id`, close all, filter, sort by host/rule/traffic/chains/age), proxy
+  groups/member switching (`PUT /proxies/:group`), configurable connections/proxy-group
+  refresh intervals and pause/refresh-now, plus a validated sing-box **mixin / override JSON**
+  deep-merged into generated configs after templates. Disconnected or single-profile Xray
+  sessions show a clear unavailable state. IPv6 remains controlled by the existing IPv6 toggle.
+- **Appearance & i18n** — System / Light / Dark plus safe accent presets (Default, Ember, Teal,
+  Violet, Green, Amber, Rose), bundled Inter / IBM Plex Mono / System font family, 90–125% font
+  scale, English + Simplified Chinese key-chrome translation layer (sidebar, Settings section
+  headings, new 3.10 dialogs; untranslated strings fall back to English), persisted layout
+  orientation, double-click-to-connect toggle and window geometry.
+- **Keyboard shortcuts** — sidebar keyboard button (or Settings → Updates & shortcuts) opens the
+  shortcut list/editor with persisted custom bindings. Defaults include `Ctrl/Cmd+E`
+  multi-test (real + speed + UDP), `Ctrl/Cmd+F` search, `Mod+Shift+C` connect toggle,
+  `Mod+Shift+N` cycle server, `Mod+Shift+P` system proxy, `Mod+Shift+T` TUN, `Mod+Shift+R/D/L/O/H`
+  for routing/DNS/logs/live views/help and `Ctrl+Alt+B` show window. Optional OS-global
+  registration uses Rune's global shortcut API (show window, connect toggle, cycle server,
+  multi-test, system proxy/TUN); headless sessions report unavailable.
+- **Updates & cores** — Settings/Updates dialog shows app and detected core versions, checks
+  configurable GitHub release feeds for Bifrost, sing-box and Xray (empty URL disables,
+  pre-release channel and local-proxy option), downloads matching platform assets to
+  `<config>/updates` with size cap and SHA-256 verification (pure-Rust digest) and installs only
+  on explicit **Install…** with `.bak` backup; extraction uses system `tar`/`unzip` or accepts
+  bare binaries. Geo/rule-set updates reuse the existing Routing geo update and show the last
+  update time. All checks are optional, background worker based and fail cleanly offline.
+- **Themes** — System / Light / Dark with the OpenCode design tokens
   (`rune-theme-opencode`): Inter + IBM Plex Mono, ember mark, hairline borders, semantic dots
   only where they mean something.
 
@@ -83,6 +218,8 @@ the app icon is `crates/bifrost/assets/icon.{svg,png,ico}`.
 | ![Import links](docs/screenshots/import-links-dark.png) | ![Settings](docs/screenshots/settings-dark.png) |
 | **Empty state** | **Subscription error** |
 | ![Empty state](docs/screenshots/empty-dark.png) | ![Subscription error](docs/screenshots/subscription-error-dark.png) |
+| **DNS settings** | **TUN & system** |
+| ![DNS settings](docs/screenshots/dns-dark.png) | ![TUN & system](docs/screenshots/tun-system-dark.png) |
 
 ## Quick start
 
@@ -113,22 +250,43 @@ Then:
    GNOME. **Disconnect** stops the core.
 
 Keyboard: `Esc` closes a dialog/menu, clears search, or clears selection; `Ctrl/Cmd+F` focuses
-search; `Enter` confirms delete dialogs.
+search; `Enter` confirms delete dialogs; `Ctrl/Cmd+E` runs the multi-test (real delay + speed +
+UDP for the connections in view). More in-app and optional OS-global shortcuts are listed and
+editable in the **Keyboard shortcuts** dialog (sidebar keyboard icon or Settings).
 
 ### Data and environment
 
 | | |
 | --- | --- |
 | Config directory | `$BIFROST_CONFIG_DIR` or `$XDG_CONFIG_HOME/bifrost` or `~/.config/bifrost` |
-| Saved state | `state.json` (mode 0600): subscriptions, profiles, settings, active/selected ids |
+| Saved state | `state.json` (mode 0600): subscriptions, profiles, settings (incl. WebDAV), active/selected ids |
+| Backups & exports | `backups/bifrost-backup-<ts>.json` and `exports/…` (mode 0600); WebDAV remote file `bifrost-backup.json` |
 | Core runtime files | `run/sing-box.json`, `run/xray.json`; `logs/core.log` |
 | `BIFROST_SING_BOX`, `BIFROST_XRAY` | Override core binary paths |
 | `BIFROST_V2RAYN_DB` | Override v2rayN database detection |
 | `BIFROST_NO_SYSTEM_PROXY=1` | Keep the system-proxy helper from touching anything (used by tests) |
+| `BIFROST_NO_AUTOSTART=1`, `BIFROST_AUTOSTART_DIR` | Disable autostart changes / redirect Linux autostart dir (tests) |
+| `BIFROST_NO_ELEVATION=1`, `BIFROST_NO_TUN_PLATFORM=1` | Disable elevated relaunch / TUN system-DNS platform hook |
 
 Defaults: mixed port `20808`, Clash API `127.0.0.1:20809`, test URL
-`https://www.gstatic.com/generate_204`, timeout `5000 ms`, subscription User-Agent
-`v2rayN/7.25.6`, auto-update off.
+`https://www.gstatic.com/generate_204`, timeout `5000 ms`, speed test URL
+`https://speed.cloudflare.com/__down?bytes=10485760`, speed timeout `10000 ms`, speed page
+size `1024 KB`, optional fast real-ping URL empty, UDP test target `ntp:pool.ntp.org`,
+mixed/real/TCP concurrency `10/10/32`, quick test preset `balanced`, auto-test/remove/sort/
+clear workflow off, subscription User-Agent `v2rayN/7.25.6`, conversion service URL empty,
+update via local proxy off, selected update groups empty (= all), auto-update off, sniffing on
+(`http,tls`), default TLS fingerprint
+`chrome`, Hysteria2 bandwidth `100/100` Mbps with `30 s` port hopping, sing-box
+`cache_file` on, IPv6 on, mux/fragmentation off, custom DNS off (Direct `223.5.5.5`, Remote
+`1.1.1.1`, Bootstrap `8.8.8.8`, FakeIP ranges `198.18.0.0/15` / `fc00::/18` when enabled),
+TUN off (stack `mixed`, MTU `9000`, `172.19.0.1/30` / `fdfe:dcba:9876::1/126`), system proxy
+off (detailed mode `set`, manual), tray off and start-on-boot off, keep-older-on-dedupe on,
+per-profile statistics off, IP API URL `https://ipinfo.io/json`, list view columns Protocol /
+Remarks / Address / Delay with Standard rows, drag sorting off and double-click connect on,
+core log level `warn` with file logging on, accent `Default` with Inter at 100% and English UI,
+in-app shortcuts on with global shortcuts off, Clash API refresh intervals 1000 ms (connections)
+/ 3000 ms (proxy groups) sorted by host with no mixin, update feeds pointing at the GitHub
+release API (no automatic checks).
 
 Credentials from subscriptions are stored only in your local `state.json` and handed to your
 local core; nothing else is uploaded. The v2rayN import opens `guiNDB.db` read-only and never
@@ -139,18 +297,36 @@ modifies it.
 ```
 crates/
   bifrost-core/   pure Rust, no UI dependency
-    model.rs         Profile / Subscription / Settings / persisted state
+    model.rs         Profile / Subscription / Settings / ViewSettings / ProfileStats / persisted state
+    profiles.rs      manual profile validation, dedupe, reorder, sort by result, regex filter helpers
+    measure.rs       UDP target parsing, direct/SOCKS5 UDP probes, download speed measurement
+    ipinfo.rs        explicit IP API JSON parser + blocking lookup (proxy-aware, mockable)
+    dns.rs           DNS settings sanitize/validation, hosts/expected-IP parsing, FakeIP helpers
     link.rs          share-link parser (vmess, vless, trojan, ss, ssr, hysteria2, tuic, …)
+    qr.rs            pure-Rust QR encode (qrcodegen) / decode (rqrr + image)
+    v2rayn_uri.rs    v2rayN internal v2rayn:// URI export (ProfileItem JSON v4, best effort)
+    backup.rs        versioned backup envelope, validation, merge/replace restore, private files
+    webdav.rs        WebDAV MKCOL/PUT/GET/DELETE client, connection check, directory/url validation
+    storage.rs       cfg-gated open-folder platform command plan
     subscription.rs  fetch + header parsing + base64 / link-list / Clash YAML decoding
-    config.rs        sing-box 1.13 pool/single configs, Xray single configs
+    config.rs        sing-box 1.13 pool/single configs, TUN inbound/front-end, Xray single configs
+    routing.rs, dns.rs routing rules/presets, DNS sanitize/validation
+    tun.rs           TUN validation/sanitization and sing-box tun inbound translation
     v2rayn.rs        read-only v2rayN SQLite import
     store.rs         atomic state file (0600)
-    engine.rs        core discovery, sing-box pool + Clash API, Xray single, tcp/real tests
-    backend.rs       thread-safe snapshot + command facade used by the UI
-    system_proxy.rs  GNOME gsettings helper
+    engine.rs        core discovery, sing-box pool + Clash API (/connections records, /proxies groups, close/switch, log tail), Xray single, TUN front-end, TCP/real/speed/UDP tests
+    hotkeys.rs       shortcut action table, accelerator parser/matcher, conflict/sanitize helpers
+    updates.rs       GitHub release feed parsing, version compare, asset selection, download/SHA-256 verify, extract/install, core version parsing
+    backend.rs       thread-safe snapshot + command facade used by the UI (delays, speed/UDP results, auto workflow, logs, Clash views)
+    system_proxy.rs  GNOME/KDE/macOS/Windows system-proxy command planners + apply
+    autostart.rs     Linux .desktop, macOS LaunchAgent, Windows Run key autostart
+    elevation.rs     pkexec/UAC/osascript relaunch + Windows UWP loopback helper
+    tun_platform.rs  auto system DNS to TUN gateway (resolvectl/netsh)
   bifrost/        Rune desktop UI over bifrost-core::Backend
-    theme.rs, icons.rs       OpenCode theme + icon catalog
-    state.rs, scenes.rs      UI state, backend sync, demo scenes
+    theme.rs, icons.rs       OpenCode theme + accent/font/scale helpers + icon catalog
+    i18n.rs                  key-chrome translation layer (English + Simplified Chinese)
+    state.rs, scenes.rs      UI state, backend sync, demo scenes (incl. logs/Clash/shortcuts/updates)
+    server_form.rs           manual Add/Edit server draft <-> Profile conversion + validation
     views/                   sidebar, connections, inspector, subscriptions, dialogs, toasts
     demo.rs                  synthetic demo dataset (no real data in the repo)
     assets/                  app icon (svg, png, ico) used by `rune bundle`
@@ -177,7 +353,9 @@ cargo test -p bifrost-core -- --ignored --nocapture   # live tests: real v2rayN 
 The live test imports a local v2rayN database (when present) into a temp directory, runs a
 real-delay test on a spread of nodes, connects through the sing-box pool, fetches the test URL
 through the local proxy, checks live traffic totals, disconnects, and connects an Xray-required
-node — printing only aggregate results.
+node — printing only aggregate results. Default tests use local mock HTTP, UDP/NTP and SOCKS5
+servers (and optional local-core probes when binaries exist) rather than external networks;
+speed/UDP probe isolation is verified with local sing-box configs/temp cleanup.
 
 Headless scenes use deterministic synthetic data (never your config):
 
@@ -188,19 +366,79 @@ BIFROST_CONFIG_DIR=/tmp/bf-demo cargo run -p bifrost -- \
 cargo run -p bifrost -- --list-scenes
 ```
 
-Scenes: `demo`, `demo-empty`, `demo-subs`, `demo-dialog-sub`, `demo-dialog-import`,
-`demo-settings`, `demo-rename`, `demo-confirm-delete`, `demo-disconnected`, `demo-testing`,
-`demo-error`, `demo-failed`, `demo-toasts`. Render them light with `--theme light`.
+Scenes: `demo`, `demo-empty`, `demo-subs`, `demo-dialog-sub`, `demo-edit-sub`,
+`demo-dialog-import`, `demo-settings`, `demo-routing`, `demo-dns`, `demo-integration`,
+`demo-rename`, `demo-confirm-delete`, `demo-disconnected`, `demo-testing`, `demo-error`,
+`demo-failed`, `demo-toasts`, `demo-share`, `demo-export`, `demo-backup`,
+`demo-confirm-reset`, `demo-logs`, `demo-core-log`, `demo-clash`, `demo-clash-proxies`,
+`demo-clash-mixin`, `demo-clash-unavailable`, `demo-shortcuts`, `demo-updates`,
+`demo-settings-zh`. Render them light with `--theme light`.
 
 ## Known limitations
 
-- ShadowsocksR, Hysteria v1 and Naive links are parsed and listed but cannot be connected by
-  the sing-box/Xray config generators.
+- ShadowsocksR, Hysteria v1 and MASQUE links are parsed and listed but cannot be connected by
+  the bundled cores (use a custom full config for core-unsupported protocols). Naive runs on
+  sing-box when built with `with_naive_outbound`.
 - Xray-only nodes (XHTTP, VLESS Encryption) run as a single-profile Xray process: switching or
   connecting restarts the core and live traffic totals are not reported for them. Real-delay
   tests still work through a transient Xray probe.
-- The system-proxy toggle is implemented for GNOME/Linux via `gsettings`; on other desktops or
-  platforms use the local `127.0.0.1:20808` SOCKS5/HTTP endpoint.
+- Speed and UDP tests spawn one isolated transient core per tested profile (bounded by the
+  configured concurrency), so large batches are heavier than pooled real-delay tests; UDP
+  results depend on the profile/core supporting UDP relay and the target answering the probe
+  (NTP mode is validated, generic targets use echo).
+- System proxy automation has GNOME/KDE/macOS/Windows backends; runtime execution was only
+  tested through pure command-plan unit tests on Linux (never touching the real session).
+  macOS `networksetup` and Windows registry paths are cfg-gated and unverified on this machine.
+- TUN mode needs administrator/root privileges (or `CAP_NET_ADMIN`) to create the interface;
+  generated configs were validated with local `sing-box check` and `xray run -test`, but no
+  live TUN device was created here. Native sing-box TUN covers sing-box profiles; Xray
+  profiles use the companion sing-box **Xray route-only** front-end. Auto system DNS to the
+  TUN gateway is implemented for Linux (`resolvectl`) and Windows (`netsh`); macOS relies on
+  the hijack-dns rule. The sing-box 1.13 TUN schema uses `address` (not legacy
+  `inet4_address`/`inet6_address`).
+- Tray, hide-on-close, auto-hide, macOS Dock and elevated relaunch use Rune's desktop APIs and
+  are wired into the live app, but this environment is headless, so only the persisted
+  settings, tray menu builder, headless scene and command/file builders were exercised. Linux
+  tray icons require a StatusNotifier host (GNOME needs an extension). UWP loopback exemption
+  is Windows-only; macOS LaunchAgent and Windows Run-key runtime writes are cfg-gated and
+  unverified here.
+- Routing & DNS: DNS/`all` rules emit into DNS sections only when **Custom DNS** is enabled
+  in the DNS window (`all` rules also emit into route tables); geo downloads use direct HTTP
+  rather than the local proxy. Xray geo rules and `geoip:` expected-IP validation require
+  local geo assets (use the Routing window's **Update geo sources** action). Custom DNS is
+  off by default; local sing-box 1.13 has no schema fields for serve-stale or parallel DNS
+  racing (emitted for Xray; raw sing-box JSON covers newer cores), and Xray only queries
+  A/AAAA so SVCB/HTTPS blocking is sing-box-only. Custom full-config profiles keep the DNS
+  object from their own JSON.
+- Connection tuning where the local core lacks a field is emitted only where supported:
+  sing-box has no mKCP transport, only boolean TLS fragmentation and no `initial_windows_size`
+  gRPC window, and its 1.13 WireGuard endpoint has no `dns` field (single-profile configs use
+  endpoint-detoured DNS servers instead; the pool does not emit per-profile WireGuard DNS).
+- QR scanning supports image files and clipboard screenshots; there is no interactive
+  full-screen capture overlay (Rune exposes no screen capture API). v2rayN internal URI export
+  is best-effort for `v2rayN` 7.x `ProfileItem` JSON (`ConfigVersion` 4); SSR/Hysteria v1/Custom
+  profiles have no v2rayN `EConfigType` and are skipped. WebDAV was tested against a local mock
+  HTTP server (MKCOL/PUT/GET/DELETE with Basic auth), not a live third-party server.
+- Clash live views (`/connections`, `/proxies`, close/switch) are only available on the
+  sing-box pool engine; single-profile Xray connections show an unavailable state. Active
+  connections update from the engine monitor (~1 s) and the dialog also polls at the configured
+  intervals. IPv6 has no runtime Clash-API switch in sing-box — use the existing IPv6 toggle.
+- Keyboard shortcuts: in-app shortcuts and binding matching are tested; OS-global registration
+  uses Rune's `AppHandle::register_shortcut_named` and was not exercised on a real desktop
+  session here (Wayland's portal / X11 grabs may reject or conflict). Global registration is
+  opt-in and currently covers show window, connect toggle, cycle server, multi-test, system
+  proxy and TUN.
+- Updates: default feed URLs are GitHub API endpoints and the app repository may be private or
+  absent; checks are optional and report clean errors offline. Downloads verify the release
+  `sha256:` digest when present and extract official `.tar.gz`/`.zip` archives via system
+  `tar`/`unzip` (Windows without those tools needs a bare binary asset). Installing never
+  happens automatically; the previous binary is backed up to `<target>.bak`. Geo/rule-set
+  downloads still use direct HTTP (3.3). Mock-server tests cover feed parsing, asset selection,
+  checksum verification/failure, download/install and backup; no live GitHub request is made in
+  default tests.
+- i18n covers key chrome strings (sidebar, Settings section headings, new 3.10 dialogs) in
+  English and Simplified Chinese; the remaining UI text is English. Font family choices are the
+  bundled Inter / IBM Plex Mono or the platform `system-ui` family.
 - Windows, macOS, iOS and Android targets are not verified here; only the Linux desktop build
   and headless tooling were tested.
 

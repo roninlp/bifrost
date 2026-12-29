@@ -3,8 +3,8 @@
 //! Monochrome by design: type and hairline surfaces carry the hierarchy; colour appears only as
 //! tiny latency/status dots, plain semantic text and the thin ember selection marker.
 
-use bifrost_core::{CoreKind, EngineStatus};
-use rune::{Color, Cursor, El, ScrollSpec, col, el, icon, row, text};
+use bifrost_core::{CoreKind, EngineStatus, ListOrientation, RowHeight};
+use rune::{Color, Cursor, DragPayload, El, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem,
     Placement, Spinner, TextInput,
@@ -28,6 +28,12 @@ pub fn connections_pane(state: &State, k: &Kit, layer: &mut Vec<El>, narrow: boo
     pane = pane.child(status_strip(state, k, narrow, pad));
     if state.show_search() {
         pane = pane.child(search_row(state, k, pad));
+    }
+    if !state.snapshot.profiles.is_empty() {
+        pane = pane.child(list_controls(state, k, layer, pad));
+        if state.batch_mode {
+            pane = pane.child(batch_bar(state, k, layer, pad));
+        }
     }
     pane = pane.child(list_area(state, k, pad));
     pane
@@ -100,12 +106,76 @@ fn header(state: &State, k: &Kit, layer: &mut Vec<El>, narrow: bool) -> El {
                     s.test_visible(false);
                 }),
         )
+        .item(
+            MenuItem::new("Speed test")
+                .key("action-speed-test")
+                .icon(&ic::ARROW_DOWN)
+                .description("Download the speed test URL through every connection in view")
+                .on_select(|s: &mut State| {
+                    s.menu = None;
+                    s.test_speed_visible();
+                }),
+        )
+        .item(
+            MenuItem::new("UDP delay test")
+                .key("action-udp-test")
+                .icon(&ic::CLOCK)
+                .description("Send a UDP probe to the configured target through each connection")
+                .on_select(|s: &mut State| {
+                    s.menu = None;
+                    s.test_udp_visible();
+                }),
+        )
         .separator()
         .item(
             MenuItem::new("Clear results")
                 .key("action-clear-delays")
                 .icon(&ic::CLOSE)
                 .on_select(|s: &mut State| s.clear_delays()),
+        )
+        .item(
+            MenuItem::new("Clear invalid results")
+                .key("action-clear-invalid-results")
+                .icon(&ic::CLOSE)
+                .description("Remove failed delay/speed/UDP results without deleting connections")
+                .on_select(|s: &mut State| s.clear_invalid_results()),
+        )
+        .separator()
+        .item(
+            MenuItem::new("Sort by test result (fastest)")
+                .key("action-sort-fast")
+                .icon(&ic::BOLT)
+                .description("Reachable servers first, failures and untested last")
+                .on_select(|s: &mut State| s.sort_by_delay(true)),
+        )
+        .item(
+            MenuItem::new("Sort by test result (slowest)")
+                .key("action-sort-slow")
+                .icon(&ic::BOLT)
+                .description("Slowest reachable servers first")
+                .on_select(|s: &mut State| s.sort_by_delay(false)),
+        )
+        .separator()
+        .item(
+            MenuItem::new("Remove duplicates")
+                .key("action-dedupe")
+                .icon(&ic::COPY)
+                .description("Respects the keep-older-entries setting")
+                .on_select(|s: &mut State| s.remove_duplicates()),
+        )
+        .item(
+            MenuItem::new("Remove insecure connections")
+                .key("action-remove-insecure")
+                .icon(&ic::TRASH)
+                .description("Allow-insecure or missing TLS on TLS protocols")
+                .on_select(|s: &mut State| s.remove_insecure()),
+        )
+        .item(
+            MenuItem::new("Remove invalid by test result")
+                .key("action-remove-failed")
+                .icon(&ic::TRASH)
+                .description("Delete connections whose latest test failed")
+                .on_select(|s: &mut State| s.remove_failed()),
         )
         .open(test_open)
         .on_close(|s: &mut State| s.menu = None)
@@ -148,6 +218,13 @@ fn header(state: &State, k: &Kit, layer: &mut Vec<El>, narrow: bool) -> El {
                 .on_select(|s: &mut State| s.open_add_sub()),
         )
         .item(
+            MenuItem::new("Add server…")
+                .key("action-add-server")
+                .icon(&ic::SERVER)
+                .description("Manually configure a VLESS, VMess, Trojan, WireGuard profile…")
+                .on_select(|s: &mut State| s.open_add_server()),
+        )
+        .item(
             MenuItem::new("Import links…")
                 .key("action-import-links")
                 .icon(&ic::LINK)
@@ -155,6 +232,34 @@ fn header(state: &State, k: &Kit, layer: &mut Vec<El>, narrow: bool) -> El {
                 .on_select(|s: &mut State| s.open_import_links()),
         )
         .separator()
+        .item(
+            MenuItem::new("Import custom config…")
+                .key("action-import-custom")
+                .icon(&ic::LINK)
+                .description("Store a full Xray or sing-box JSON config")
+                .on_select(|s: &mut State| s.open_import_custom()),
+        )
+        .item(
+            MenuItem::new("Import from clipboard")
+                .key("action-import-clipboard")
+                .icon(&ic::COPY)
+                .description("One-click import of share links (or QR image) from the clipboard")
+                .on_select_tx(|s: &mut State, tx: &mut rune::Tx| s.import_from_clipboard(tx)),
+        )
+        .item(
+            MenuItem::new("Scan QR image…")
+                .key("action-scan-qr-file")
+                .icon(&ic::QR)
+                .description("Decode a QR code from a PNG/JPEG/WebP image file")
+                .on_select_tx(|s: &mut State, tx: &mut rune::Tx| s.pick_qr_file(tx)),
+        )
+        .item(
+            MenuItem::new("Scan QR from clipboard")
+                .key("action-scan-qr-clipboard")
+                .icon(&ic::QR)
+                .description("Decode a QR code from an image copied to the clipboard")
+                .on_select_tx(|s: &mut State, tx: &mut rune::Tx| s.scan_clipboard_qr(tx)),
+        )
         .item(
             MenuItem::new("Import from v2rayN")
                 .key("action-import-v2rayn")
@@ -165,10 +270,37 @@ fn header(state: &State, k: &Kit, layer: &mut Vec<El>, narrow: bool) -> El {
                     s.import_v2rayn();
                 }),
         )
+        .separator()
+        .item(
+            MenuItem::new("Export all profiles…")
+                .key("action-export-all")
+                .icon(&ic::DOWNLOAD)
+                .description("Share links, Base64 list, v2rayN URI or full config")
+                .on_select(|s: &mut State| {
+                    s.menu = None;
+                    s.open_export_all();
+                }),
+        )
         .open(add_open)
         .on_close(|s: &mut State| s.menu = None)
         .build(k, layer);
 
+    if let Some(sub) = state.group_sub()
+        && sub.kind != bifrost_core::SubKind::Local
+        && !state.is_refreshing(&sub.id)
+    {
+        let gid = sub.id.clone();
+        actions = actions.child(
+            IconButton::new(&ic::REFRESH)
+                .variant(IconButtonVariant::Neutral)
+                .control_size(btn)
+                .label("Update this group")
+                .help("Update only this subscription/group")
+                .on_press(move |s: &mut State| s.refresh_subscription(&gid))
+                .build(k)
+                .key("btn-update-group"),
+        );
+    }
     actions = actions
         .child(
             row()
@@ -530,6 +662,315 @@ fn search_row(state: &State, k: &Kit, pad: f32) -> El {
 }
 
 // ---------------------------------------------------------------------------
+// List controls: regex filter, view options, batch selection
+// ---------------------------------------------------------------------------
+
+fn list_controls(state: &State, k: &Kit, _layer: &mut Vec<El>, pad: f32) -> El {
+    let mut row_el = row()
+        .key("list-controls")
+        .w_full()
+        .px(pad)
+        .pb(8.0)
+        .gap(6.0)
+        .items_center()
+        .child(
+            el().grow(1.0).min_w(0.0).child(
+                TextInput::new(&state.regex_input)
+                    .width(None)
+                    .placeholder("Filter remarks by regex (Enter)")
+                    .label("Remarks regex filter")
+                    .leading_icon(&ic::SEARCH)
+                    .invalid(state.regex_error.is_some())
+                    .on_key(
+                        |s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx| -> bool {
+                            match ev.key {
+                                rune::Key::Enter => {
+                                    s.apply_regex_filter();
+                                    true
+                                }
+                                rune::Key::Escape => {
+                                    if !s.regex_input.text.is_empty() || s.has_regex_filter() {
+                                        s.clear_regex_filter();
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                _ => false,
+                            }
+                        },
+                    )
+                    .on_edit(|s: &mut State| &mut s.regex_input)
+                    .build(k)
+                    .key("regex-filter"),
+            ),
+        );
+    if state.has_regex_filter() {
+        let shown = state.visible_profiles().len();
+        row_el = row_el
+            .child(
+                text(format!("{shown} match{}", if shown == 1 { "" } else { "es" }))
+                    .font(theme::mono(10.5, 450.0))
+                    .color(k.c.text_faint)
+                    .key("regex-count"),
+            )
+            .child(
+                IconButton::new(&ic::CLOSE)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Mini)
+                    .label("Clear regex filter")
+                    .help("Clear remarks regex filter")
+                    .on_press(|s: &mut State| s.clear_regex_filter())
+                    .build(k)
+                    .key("regex-clear"),
+            );
+    }
+    row_el = row_el
+        .child(
+            Button::new(if state.batch_mode { "Selecting" } else { "Select" })
+                .variant(if state.batch_mode {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Neutral
+                })
+                .control_size(ControlSize::Small)
+                .help("Multi-select connections for batch actions")
+                .on_press(|s: &mut State| s.toggle_batch_mode())
+                .build(k)
+                .key("btn-select-mode"),
+        )
+        .child(
+            Button::new("View")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .leading_with(|c| icon(&ic::SETTINGS, 11.5).color(c))
+                .help("Columns, row height, orientation and drag sorting")
+                .on_press(|s: &mut State| s.open_view_dialog())
+                .build(k)
+                .key("btn-view-options"),
+        );
+    let mut col_el = col().w_full().child(row_el);
+    if let Some(err) = &state.regex_error {
+        col_el = col_el.child(
+            row().w_full().px(pad).pb(6.0).child(
+                text(err.clone())
+                    .font(theme::sans(11.0, 450.0))
+                    .color(k.c.warning.fg)
+                    .key("regex-error"),
+            ),
+        );
+    }
+    col_el
+}
+
+fn batch_bar(state: &State, k: &Kit, layer: &mut Vec<El>, pad: f32) -> El {
+    let ids = state.batch_ids();
+    let n = ids.len();
+    let move_open = state.menu == Some(MenuKind::BatchMove);
+    let move_trigger = Button::new("Move to")
+        .variant(ButtonVariant::Neutral)
+        .control_size(ControlSize::Small)
+        .help("Move selected connections to a group")
+        .on_press(|s: &mut State| {
+            s.menu = if s.menu == Some(MenuKind::BatchMove) {
+                None
+            } else {
+                Some(MenuKind::BatchMove)
+            };
+        })
+        .build(k)
+        .key("batch-move-trigger");
+    let mut move_menu = Menu::new("menu-batch-move")
+        .trigger(move_trigger)
+        .placement(Placement::BottomStart)
+        .min_width(220.0)
+        .item(
+            MenuItem::new("Ungrouped")
+                .key("action-move-ungrouped")
+                .icon(&ic::SERVER)
+                .on_select(|s: &mut State| s.batch_move_group(None)),
+        );
+    for (i, sub) in state.snapshot.subscriptions.iter().enumerate() {
+        let sub_id = sub.id.clone();
+        let label = sub.name.clone();
+        move_menu = move_menu.item(
+            MenuItem::new(label)
+                .key(format!("action-move-group-{i}"))
+                .icon(&ic::SERVER)
+                .on_select(move |s: &mut State| s.batch_move_group(Some(sub_id.clone()))),
+        );
+    }
+    let move_el = move_menu
+        .open(move_open)
+        .on_close(|s: &mut State| s.menu = None)
+        .build(k, layer);
+
+    let top = row()
+        .w_full()
+        .gap(6.0)
+        .items_center()
+        .child(
+            text(format!(
+                "{n} selected · {} in view",
+                state.visible_profiles().len()
+            ))
+            .font(theme::mono(11.0, 500.0))
+            .color(k.c.text_base)
+            .key("batch-count"),
+        )
+        .child(el().grow(1.0).min_w(0.0))
+        .child(
+            Button::new("Select all")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| s.select_all_visible())
+                .build(k)
+                .key("batch-select-all"),
+        )
+        .child(
+            Button::new("Clear")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| s.clear_multi_selected())
+                .build(k)
+                .key("batch-clear"),
+        )
+        .child(
+            Button::new("Done")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| s.toggle_batch_mode())
+                .build(k)
+                .key("batch-done"),
+        );
+    let actions = row()
+        .w_full()
+        .gap(5.0)
+        .items_center()
+        .flex_wrap()
+        .child(
+            Button::new("Test TCP")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .disabled(n == 0)
+                .on_press(|s: &mut State| s.batch_test(false))
+                .build(k)
+                .key("batch-test-tcp"),
+        )
+        .child(
+            Button::new("Test real")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .disabled(n == 0)
+                .on_press(|s: &mut State| s.batch_test(true))
+                .build(k)
+                .key("batch-test-real"),
+        )
+        .child(
+            Button::new("Test speed")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .disabled(n == 0)
+                .on_press(|s: &mut State| s.batch_speed())
+                .build(k)
+                .key("batch-test-speed"),
+        )
+        .child(
+            Button::new("Test UDP")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .disabled(n == 0)
+                .on_press(|s: &mut State| s.batch_udp())
+                .build(k)
+                .key("batch-test-udp"),
+        )
+        .child(move_el)
+        .child(
+            Button::new("Up")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .disabled(n == 0)
+                .on_press(|s: &mut State| s.batch_reorder(bifrost_core::ReorderAction::Up))
+                .build(k)
+                .key("batch-up"),
+        )
+        .child(
+            Button::new("Down")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .disabled(n == 0)
+                .on_press(|s: &mut State| s.batch_reorder(bifrost_core::ReorderAction::Down))
+                .build(k)
+                .key("batch-down"),
+        )
+        .child(
+            Button::new("Top")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .disabled(n == 0)
+                .on_press(|s: &mut State| s.batch_reorder(bifrost_core::ReorderAction::Top))
+                .build(k)
+                .key("batch-top"),
+        )
+        .child(
+            Button::new("Bottom")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .disabled(n == 0)
+                .on_press(|s: &mut State| s.batch_reorder(bifrost_core::ReorderAction::Bottom))
+                .build(k)
+                .key("batch-bottom"),
+        )
+        .child(
+            Button::new("Export")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .disabled(n == 0)
+                .help("Copy share links for selected connections")
+                .on_press(|s: &mut State, tx: &mut rune::Tx| s.batch_export(tx))
+                .build(k)
+                .key("batch-export"),
+        )
+        .child(
+            Button::new("Export…")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .disabled(n == 0)
+                .help("Open export options for selected connections")
+                .on_press(|s: &mut State| s.open_export_selected())
+                .build(k)
+                .key("batch-export-dialog"),
+        )
+        .child(
+            Button::new("Delete")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .disabled(n == 0)
+                .on_press(|s: &mut State| s.batch_delete())
+                .build(k)
+                .key("batch-delete"),
+        );
+
+    row()
+        .w_full()
+        .px(pad)
+        .pb(8.0)
+        .child(
+            col()
+                .key("batch-bar")
+                .w_full()
+                .gap(6.0)
+                .px(10.0)
+                .py(8.0)
+                .radius(8.0)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_weak)
+                .child(top)
+                .child(actions),
+        )
+}
+
+// ---------------------------------------------------------------------------
 // List / empty states
 // ---------------------------------------------------------------------------
 
@@ -562,8 +1003,13 @@ fn list_area(state: &State, k: &Kit, pad: f32) -> El {
 
     let entries = state.list_entries();
     let has_rows = entries.iter().any(|e| matches!(e, ListEntry::Row(_)));
-    if !has_rows && !query.is_empty() {
-        return center_state(no_matches(&query, k), k);
+    let effective_filter = if !query.is_empty() {
+        query.clone()
+    } else {
+        state.regex_applied.clone()
+    };
+    if !has_rows && !effective_filter.is_empty() {
+        return center_state(no_matches(&effective_filter, k), k);
     }
 
     let mut children: Vec<El> = Vec::with_capacity(entries.len() + 2);
@@ -576,13 +1022,30 @@ fn list_area(state: &State, k: &Kit, pad: f32) -> El {
                 sub_id,
                 error,
                 refreshing,
-                ..
+                collapsed,
             } => {
                 let mut h = row().w_full().h(32.0).gap(7.0).items_center();
                 if !first_header {
                     h = h.pt(6.0);
                 }
                 first_header = false;
+                if let Some(id) = sub_id {
+                    let gid = id.to_owned();
+                    h = h.child(
+                        IconButton::new(if collapsed {
+                            &ic::CHEVRON_RIGHT
+                        } else {
+                            &ic::CHEVRON_DOWN
+                        })
+                        .variant(IconButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Mini)
+                        .label(if collapsed { "Expand group" } else { "Collapse group" })
+                        .help(if collapsed { "Expand group" } else { "Collapse group" })
+                        .on_press(move |s: &mut State| s.toggle_group_collapsed(&gid))
+                        .build(k)
+                        .key(format!("group-toggle-{}", id)),
+                    );
+                }
                 h = h
                     .child(
                         text(title.to_owned())
@@ -619,6 +1082,24 @@ fn list_area(state: &State, k: &Kit, pad: f32) -> El {
         }
     }
 
+    let horizontal = state.snapshot.settings.view.orientation == ListOrientation::Horizontal;
+    let content = if horizontal {
+        row()
+            .w_full()
+            .px(pad - 4.0)
+            .pb(20.0)
+            .gap(8.0)
+            .flex_wrap()
+            .items_start()
+            .children(children)
+    } else {
+        col()
+            .w_full()
+            .px(pad - 4.0)
+            .pb(20.0)
+            .gap(1.0)
+            .children(children)
+    };
     col()
         .key("connection-list")
         .role("list")
@@ -629,14 +1110,7 @@ fn list_area(state: &State, k: &Kit, pad: f32) -> El {
             stick_bottom: false,
         })
         .scroll_edge_fade(12.0)
-        .child(
-            col()
-                .w_full()
-                .px(pad - 4.0)
-                .pb(20.0)
-                .gap(1.0)
-                .children(children),
-        )
+        .child(content)
 }
 
 fn center_state(body: El, k: &Kit) -> El {
@@ -855,15 +1329,40 @@ fn error_state(id: &str, name: &str, error: &str, k: &Kit) -> El {
 // Connection row (flat, typographic)
 // ---------------------------------------------------------------------------
 
+/// Payload carried while dragging a connection row (drag-to-sort is opt-in).
+#[derive(Clone, Debug)]
+pub struct ProfileDragPayload(pub String);
+
+fn network_short(network: &str) -> String {
+    match network.trim().to_ascii_lowercase().as_str() {
+        "" | "tcp" | "raw" => "TCP".into(),
+        "ws" => "WS".into(),
+        "grpc" => "gRPC".into(),
+        "http" | "h2" => "HTTP".into(),
+        "httpupgrade" => "HTTPUp.".into(),
+        "xhttp" => "XHTTP".into(),
+        "kcp" => "mKCP".into(),
+        "quic" => "QUIC".into(),
+        "udp" => "UDP".into(),
+        other => other.to_ascii_uppercase(),
+    }
+}
+
 fn connection_row(state: &State, p: &bifrost_core::Profile, k: &Kit) -> El {
+    let view = &state.snapshot.settings.view;
+    let horizontal = view.orientation == ListOrientation::Horizontal;
+    let row_h = view.row_height.points();
+    let compact = matches!(view.row_height, RowHeight::Compact);
     let id = p.id.clone();
     let selected = state.snapshot.selected_id.as_deref() == Some(p.id.as_str());
     let active = state.is_active(&p.id);
+    let checked = state.batch_mode && state.multi_selected.contains(&p.id);
     let ember = theme::brand(k.dark);
+    let day = bifrost_core::now_unix() / 86_400;
 
-    let mut title_row = row().gap(7.0).items_center().child(
+    let mut title_row = row().gap(6.0).items_center().child(
         text(p.display_name().to_owned())
-            .font(theme::sans(13.5, 550.0))
+            .font(theme::sans(if compact { 12.5 } else if horizontal { 13.0 } else { 13.5 }, 550.0))
             .color(k.c.text_base)
             .min_w(0.0)
             .truncate()
@@ -885,89 +1384,458 @@ fn connection_row(state: &State, p: &bifrost_core::Profile, k: &Kit) -> El {
         );
     }
 
-    let meta_row = row()
-        .gap(6.0)
-        .items_center()
+    let show_address = view.show_address;
+    let show_port = view.show_port;
+    let meta_text = if show_address || show_port {
+        p.transport_label()
+    } else {
+        format!("{} · {}", p.endpoint(), p.transport_label())
+    };
+    let title_block = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(if compact { 0.0 } else { 1.0 })
         .child(
-            text(p.endpoint())
-                .font(theme::mono(11.5, 450.0))
-                .color(k.c.text_muted)
-                .shrink(),
-        )
-        .child(
-            text(p.transport_label())
+            if state.batch_mode {
+                title_row.key("row-title-selectable")
+            } else {
+                title_row
+            },
+        );
+    let title_block = if compact {
+        title_block
+    } else {
+        title_block.child(
+            text(meta_text)
                 .font(theme::sans(11.5, 440.0))
                 .color(k.c.text_faint)
                 .min_w(0.0)
-                .truncate(),
-        );
+                .truncate()
+                .key("row-meta"),
+        )
+    };
 
-    row()
-        .key(format!("row-{}", p.id))
-        .role("listitem")
-        .label(format!(
-            "{} — {} on {}",
-            p.display_name(),
-            p.protocol.label(),
-            p.endpoint()
-        ))
-        .description(if active { "active" } else { "" })
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .w_full()
-        .h(54.0)
-        .pl(4.0)
-        .pr(10.0)
-        .gap(8.0)
-        .items_center()
-        .radius(6.0)
-        .fill(if selected {
-            k.c.layer_01
+    let auto_width = |text: &str, min: f32, max: f32| -> f32 {
+        if view.auto_fit_columns {
+            ((text.chars().count() as f32) * 6.2 + 14.0).clamp(min, max)
         } else {
-            Color::TRANSPARENT
-        })
-        .hover_fill(k.c.hover)
-        .on_press({
-            let id = id.clone();
-            move |s: &mut State| {
-                if s.rows_clickable() {
-                    s.select_profile(Some(id.clone()));
-                }
-            }
-        })
-        .on_double_press({
-            let id = id.clone();
-            move |s: &mut State| {
-                if s.rows_clickable() {
-                    s.row_activate(&id);
-                }
-            }
-        })
-        .child(el().w(2.0).h(20.0).shrink().radius(1.0).fill(if selected {
-            ember
-        } else {
-            Color::TRANSPARENT
-        }))
-        .child(
-            text(theme::protocol_tag(p.protocol))
+            min
+        }
+    };
+    let mut cells: Vec<El> = Vec::new();
+    let push = |el: El, cells: &mut Vec<El>| {
+        cells.push(el);
+    };
+
+    if view.show_protocol {
+        let text_tag = theme::protocol_tag(p.protocol);
+        let w = auto_width(text_tag, 46.0, 70.0);
+        push(
+            text(text_tag.to_owned())
                 .font(theme::mono(9.5, 550.0))
-                .color(if selected {
-                    k.c.text_muted
-                } else {
-                    k.c.text_faint
-                })
-                .w(46.0)
-                .shrink(),
-        )
-        .child(
-            col()
-                .grow(1.0)
+                .color(if selected { k.c.text_muted } else { k.c.text_faint })
+                .w(w)
                 .min_w(0.0)
-                .gap(1.0)
-                .child(title_row)
-                .child(meta_row),
-        )
-        .child(latency_chip(state, p, k))
+                .key("col-protocol"),
+            &mut cells,
+        );
+    }
+    if view.show_remarks {
+        push(title_block, &mut cells);
+    } else {
+        // Keep title accessible when remarks column is hidden by rendering a compact label.
+        push(
+            row().grow(1.0).min_w(0.0).child(
+                text(p.display_name().to_owned())
+                    .font(theme::sans(12.0, 500.0))
+                    .color(k.c.text_muted)
+                    .truncate(),
+            ),
+            &mut cells,
+        );
+    }
+    if view.show_address {
+        let addr = p.address.clone();
+        let w = auto_width(&addr, 168.0, 250.0);
+        push(
+            text(addr.clone())
+                .font(theme::mono(11.0, 450.0))
+                .color(k.c.text_muted)
+                .w(w)
+                .min_w(0.0)
+                .truncate()
+                .help_when_truncated(addr)
+                .key("col-address"),
+            &mut cells,
+        );
+    }
+    if view.show_port {
+        let port = p.port.to_string();
+        let w = auto_width(&port, 42.0, 60.0);
+        push(
+            text(port)
+                .font(theme::mono(11.0, 450.0))
+                .color(k.c.text_muted)
+                .w(w)
+                .min_w(0.0)
+                .key("col-port"),
+            &mut cells,
+        );
+    }
+    if view.show_network {
+        let net = network_short(&p.network);
+        let w = auto_width(&net, 48.0, 80.0);
+        push(
+            text(net)
+                .font(theme::mono(10.5, 450.0))
+                .color(k.c.text_faint)
+                .w(w)
+                .min_w(0.0)
+                .key("col-network"),
+            &mut cells,
+        );
+    }
+    if view.show_security {
+        let sec = p.tls.label().to_string();
+        let w = auto_width(&sec, 52.0, 76.0);
+        push(
+            text(sec)
+                .font(theme::mono(10.5, 450.0))
+                .color(k.c.text_faint)
+                .w(w)
+                .min_w(0.0)
+                .key("col-security"),
+            &mut cells,
+        );
+    }
+    if view.show_subscription {
+        let name = state.sub_name(p.sub_id.as_deref());
+        let w = auto_width(&name, 78.0, 130.0);
+        push(
+            text(name.clone())
+                .font(theme::sans(11.0, 440.0))
+                .color(k.c.text_faint)
+                .w(w)
+                .min_w(0.0)
+                .truncate()
+                .help_when_truncated(name)
+                .key("col-subscription"),
+            &mut cells,
+        );
+    }
+    if view.show_delay {
+        push(latency_chip(state, p, k), &mut cells);
+    }
+    if view.show_speed {
+        use bifrost_core::SpeedState;
+        let speed_result = state.snapshot.speeds.get(&p.id);
+        let live = if active {
+            state
+                .snapshot
+                .profile_speeds
+                .get(&p.id)
+                .copied()
+                .or_else(|| {
+                    let t = &state.snapshot.traffic;
+                    (t.up_bps > 0 || t.down_bps > 0).then_some((t.up_bps, t.down_bps))
+                })
+        } else {
+            None
+        };
+        let cell = match speed_result {
+            Some(SpeedState::Testing) => text("Testing…".to_owned())
+                .font(theme::mono(10.5, 450.0))
+                .color(k.c.text_muted)
+                .w(auto_width("Testing…", 88.0, 130.0))
+                .min_w(0.0)
+                .truncate()
+                .key("col-speed"),
+            Some(SpeedState::Ok {
+                bytes_per_sec,
+                bytes,
+                elapsed_ms,
+            }) => {
+                let label = format!("↓{}", theme::fmt_rate(*bytes_per_sec));
+                text(label.clone())
+                    .font(theme::mono(10.5, 500.0))
+                    .color(k.c.text_muted)
+                    .w(auto_width(&label, 88.0, 130.0))
+                    .min_w(0.0)
+                    .truncate()
+                    .help(format!(
+                        "Speed test: {label} ({} in {} ms)",
+                        theme::fmt_bytes(*bytes),
+                        elapsed_ms
+                    ))
+                    .key("col-speed")
+            }
+            Some(SpeedState::Failed { message }) => {
+                let label = if message.contains("timeout") {
+                    "Timeout"
+                } else {
+                    "Failed"
+                };
+                text(label.to_owned())
+                    .font(theme::mono(10.5, 450.0))
+                    .color(k.c.danger.fg)
+                    .w(auto_width(label, 88.0, 130.0))
+                    .min_w(0.0)
+                    .truncate()
+                    .help(format!("Speed test failed: {message}"))
+                    .key("col-speed")
+            }
+            None => {
+                let label = match live {
+                    Some((up, down)) => {
+                        format!("↓{} ↑{}", theme::fmt_rate(down), theme::fmt_rate(up))
+                    }
+                    None => "—".into(),
+                };
+                text(label.clone())
+                    .font(theme::mono(10.5, 450.0))
+                    .color(if active { k.c.text_muted } else { k.c.text_faint })
+                    .w(auto_width(&label, 88.0, 130.0))
+                    .min_w(0.0)
+                    .truncate()
+                    .key("col-speed")
+            }
+        };
+        push(cell, &mut cells);
+    }
+    if view.ip_visible() {
+        let label = state
+            .ip_info_for(&p.id)
+            .map(|i| i.summary())
+            .unwrap_or_else(|| "—".into());
+        push(
+            text(label.clone())
+                .font(theme::sans(10.5, 440.0))
+                .color(k.c.text_muted)
+                .w(auto_width(&label, 110.0, 190.0))
+                .min_w(0.0)
+                .truncate()
+                .help_when_truncated(label)
+                .key("col-ip"),
+            &mut cells,
+        );
+    }
+    if view.show_today || view.show_total {
+        let stat = state.profile_stats(&p.id);
+        if view.show_today {
+            let label = match (state.snapshot.settings.stats_enabled, stat) {
+                (true, Some(s)) => {
+                    let (tu, td) = s.today_on(day);
+                    if tu == 0 && td == 0 {
+                        "—".into()
+                    } else {
+                        format!("↓{} ↑{}", theme::fmt_bytes(td), theme::fmt_bytes(tu))
+                    }
+                }
+                _ => "—".into(),
+            };
+            push(
+                text(label.clone())
+                    .font(theme::mono(10.0, 450.0))
+                    .color(k.c.text_faint)
+                    .w(auto_width(&label, 92.0, 140.0))
+                    .min_w(0.0)
+                    .truncate()
+                    .key("col-today"),
+                &mut cells,
+            );
+        }
+        if view.show_total {
+            let label = match (state.snapshot.settings.stats_enabled, stat) {
+                (true, Some(s)) if s.up > 0 || s.down > 0 => {
+                    format!("↓{} ↑{}", theme::fmt_bytes(s.down), theme::fmt_bytes(s.up))
+                }
+                _ => "—".into(),
+            };
+            push(
+                text(label.clone())
+                    .font(theme::mono(10.0, 450.0))
+                    .color(k.c.text_faint)
+                    .w(auto_width(&label, 100.0, 150.0))
+                    .min_w(0.0)
+                    .truncate()
+                    .key("col-total"),
+                &mut cells,
+            );
+        }
+    }
+
+    let mut marker = el()
+        .w(2.0)
+        .h(if compact { 16.0 } else { 20.0 })
+        .shrink()
+        .radius(1.0)
+        .fill(if selected { ember } else { Color::TRANSPARENT });
+    if state.batch_mode {
+        marker = el()
+            .w(2.0)
+            .h(if compact { 16.0 } else { 20.0 })
+            .shrink()
+            .radius(1.0)
+            .fill(if selected { ember } else { Color::TRANSPARENT });
+    }
+    let mut leading: Vec<El> = vec![marker];
+    if state.batch_mode {
+        leading.push(
+            row()
+                .w(16.0)
+                .h(16.0)
+                .shrink()
+                .items_center()
+                .justify_center()
+                .radius(4.0)
+                .fill(if checked {
+                    ember
+                } else {
+                    Color::TRANSPARENT
+                })
+                .border(1.0, if checked { ember } else { k.c.border_weak })
+                .child(
+                    text(if checked { "✓" } else { "" })
+                        .font(theme::sans(10.0, 700.0))
+                        .color(k.c.bg_base)
+                        .key(format!("row-check-{}", p.id)),
+                )
+                .key(format!("row-checkbox-{}", p.id)),
+        );
+    }
+    if view.drag_sort {
+        leading.push(
+            text("⋮⋮")
+                .font(theme::mono(10.0, 450.0))
+                .color(k.c.text_faint)
+                .shrink()
+                .help("Drag to reorder"),
+        );
+    }
+
+    let drag_id = id.clone();
+    let drop_target = id.clone();
+    let press_id = id.clone();
+    let double_id = id.clone();
+    let drag_enabled = view.drag_sort;
+
+    let base_fill = if selected {
+        k.c.layer_01
+    } else {
+        Color::TRANSPARENT
+    };
+
+    let row_el = if horizontal {
+        let mut card_cells = row().w_full().gap(6.0).items_center();
+        for c in cells {
+            card_cells = card_cells.child(c);
+        }
+        col()
+            .key(format!("row-{}", p.id))
+            .role("listitem")
+            .label(format!(
+                "{} — {} on {}",
+                p.display_name(),
+                p.protocol.label(),
+                p.endpoint()
+            ))
+            .description(if active { "active" } else { "" })
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .w(356.0)
+            .shrink()
+            .min_h(if compact { 54.0 } else if row_h <= 54.0 { 70.0 } else { 78.0 })
+            .px(9.0).py(8.0)
+            .gap(4.0)
+            .radius(8.0)
+            .fill(if selected { k.c.layer_01 } else { k.c.layer_01 })
+            .border(1.0, if selected { k.c.border_strong } else { k.c.border_weak })
+            .hover_fill(k.c.hover)
+            .children(leading)
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .items_center()
+                    .child(
+                        text(p.display_name().to_owned())
+                            .font(theme::sans(13.0, 560.0))
+                            .color(k.c.text_base)
+                            .min_w(0.0)
+                            .truncate(),
+                    )
+                    .child(if active {
+                        text("Active")
+                            .font(theme::sans(10.5, 500.0))
+                            .color(k.c.text_muted)
+                    } else {
+                        el()
+                    }),
+            )
+            .child(card_cells)
+    } else {
+        let mut r = row()
+            .key(format!("row-{}", p.id))
+            .role("listitem")
+            .label(format!(
+                "{} — {} on {}",
+                p.display_name(),
+                p.protocol.label(),
+                p.endpoint()
+            ))
+            .description(if active { "active" } else { "" })
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .w_full()
+            .h(row_h)
+            .pl(4.0)
+            .pr(10.0)
+            .gap(if view.auto_fit_columns { 6.0 } else { 8.0 })
+            .items_center()
+            .radius(6.0)
+            .fill(base_fill)
+            .hover_fill(k.c.hover)
+            .children(leading);
+        for c in cells {
+            r = r.child(c);
+        }
+        r
+    };
+
+    let mut row_el = row_el
+        .on_press(move |s: &mut State| {
+            if !s.rows_clickable() {
+                return;
+            }
+            s.select_profile(Some(press_id.clone()));
+            if s.batch_mode {
+                s.toggle_multi_selected(&press_id);
+            }
+        })
+        .on_double_press(move |s: &mut State| {
+            if s.rows_clickable() && s.snapshot.settings.view.double_click_activate {
+                s.row_activate(&double_id);
+            }
+        });
+    if drag_enabled {
+        row_el = row_el
+            .on_drag_payload(move |s: &State| {
+                if s.snapshot.settings.view.drag_sort && s.rows_clickable() {
+                    Some(DragPayload::new(ProfileDragPayload(drag_id.clone())))
+                } else {
+                    None
+                }
+            })
+            .accepts_payload(|s: &State, payload| {
+                s.snapshot.settings.view.drag_sort && payload.is::<ProfileDragPayload>()
+            })
+            .on_payload_drop(move |s: &mut State, payload, _point, _tx| {
+                if let Some(drag) = payload.downcast_ref::<ProfileDragPayload>() {
+                    s.drop_profile_on(&drag.0, &drop_target);
+                }
+            });
+    }
+    row_el
 }
 
 fn latency_chip(state: &State, p: &bifrost_core::Profile, k: &Kit) -> El {

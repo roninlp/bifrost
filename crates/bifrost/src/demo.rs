@@ -4,7 +4,10 @@
 //! TEST-NET IP ranges (203.0.113.0/24, 198.51.100.0/24, 192.0.2.0/24). No real
 //! subscription URL, server address or credential appears in this file.
 
-use bifrost_core::{Profile, Protocol, Settings, SubUsage, Subscription, TlsMode};
+use bifrost_core::{
+    ConnectionRecord, Profile, Protocol, ProxyGroup, ProxyMember, RoutingPreset, RoutingSettings,
+    Settings, SubUsage, Subscription, TlsMode, preset_rules,
+};
 
 pub const DAY: i64 = 86_400;
 pub const HOUR: i64 = 3_600;
@@ -575,9 +578,18 @@ pub fn synthetic_profiles(sub: &Subscription, now: i64) -> Vec<Profile> {
     out
 }
 
-/// Demo settings: defaults plus a plausible test URL kept as default.
+/// Demo settings: defaults plus a plausible regional routing preset.
 pub fn demo_settings() -> Settings {
-    Settings::default()
+    let mut s = Settings::default();
+    let mut routing = RoutingSettings::default();
+    routing.rules = preset_rules(RoutingPreset::China);
+    routing.preset = RoutingPreset::China.tag().to_string();
+    routing.geo_update_interval_hours = 24;
+    routing.last_geo_update = Some(1_800_000_000 - 2 * DAY);
+    s.routing = routing;
+    s.stats_enabled = true;
+    s.keep_older_on_dedupe = true;
+    s
 }
 
 /// Core binaries reported as available in demo scenes.
@@ -586,6 +598,123 @@ pub fn demo_cores() -> bifrost_core::CoreAvailability {
         sing_box: Some(std::path::PathBuf::from("/usr/local/bin/sing-box")),
         xray: Some(std::path::PathBuf::from("/usr/local/bin/xray")),
     }
+}
+
+/// Synthetic application log lines for the log viewer demo.
+pub fn demo_logs() -> Vec<String> {
+    vec![
+        "[09:58:02] App started · configuration loaded".to_string(),
+        "[09:58:03] Proxy cores detected: sing-box, Xray".to_string(),
+        "[09:58:14] Connected to Tokyo · NTT Edge 01 via sing-box".to_string(),
+        "[09:58:14] Local mixed proxy listening on 127.0.0.1:20808".to_string(),
+        "[09:59:01] Clash API refresh: 7 active connections".to_string(),
+        "[09:59:31] Latency test finished · 17 tested, 16 reachable".to_string(),
+        "[10:00:02] Subscription “Tokyo Edge” refreshed · 5 connections".to_string(),
+        "[10:00:44] Warning: subscription “Seoul Backup” returned HTTP 403".to_string(),
+        "[10:01:09] Error: transient test core timed out for Sydney · SYD 01".to_string(),
+        "[10:01:20] Switched proxy selector to Tokyo · SoftBank WS 02".to_string(),
+        "[10:02:05] Geo sources up to date (geoip.dat, geosite.dat)".to_string(),
+    ]
+}
+
+/// Synthetic sing-box style core log tail for the log viewer demo (no real addresses).
+pub fn demo_core_log() -> String {
+    [
+        "2026-01-01 10:00:01 INFO[0000] sing-box started (version 1.13.19)",
+        "2026-01-01 10:00:01 INFO[0000] inbound/mixed[socks]: tcp server started at 127.0.0.1:20808",
+        "2026-01-01 10:00:01 INFO[0000] experimental/clash_api: restapi: listening at 127.0.0.1:20809",
+        "2026-01-01 10:00:05 INFO[0004] inbound connection to www.example.net:443",
+        "2026-01-01 10:00:05 DEBUG[0004] outbound/vless[jp-01]: connected to jp-01.tokyo-edge.example:443",
+        "2026-01-01 10:00:06 INFO[0005] inbound connection to api.service.example:443",
+        "2026-01-01 10:00:09 WARN[0008] outbound connection to slow.example.net:443: handshake timeout",
+        "2026-01-01 10:00:12 INFO[0011] inbound connection to cdn.assets.example:443",
+        "2026-01-01 10:00:19 ERROR[0018] dns: exchange failed for blocked.example: context deadline exceeded",
+    ]
+    .join("\n")
+}
+
+/// Synthetic active Clash API connections for the demo.
+pub fn demo_clash_connections(profiles: &[Profile], now: i64) -> Vec<ConnectionRecord> {
+    let tags: Vec<String> = profiles.iter().take(4).map(|p| p.id.clone()).collect();
+    let tag = |i: usize| {
+        if tags.is_empty() {
+            return String::new();
+        }
+        tags[i % tags.len()].clone()
+    };
+    let rows: [(&str, &str, u16, &str, &str, &str, u64, u64); 7] = [
+        ("www.example.net", "203.0.113.10", 443, "tcp", "DomainSuffix", "example.net", 184_320, 2_412_800),
+        ("api.service.example", "203.0.113.24", 443, "tcp", "DomainKeyword", "service", 96_512, 884_224),
+        ("cdn.assets.example", "198.51.100.7", 443, "tcp", "RuleSet", "geosite-example", 42_112, 6_920_100),
+        ("push.edge.example", "198.51.100.19", 443, "tcp", "DomainSuffix", "edge.example", 12_800, 64_300),
+        ("ntp.pool.example", "192.0.2.123", 123, "udp", "IPCIDR", "192.0.2.0/24", 2_048, 2_048),
+        ("update.vendor.example", "203.0.113.88", 443, "tcp", "ProcessName", "updater", 8_192, 128_400),
+        ("metrics.internal.example", "192.0.2.40", 8443, "tcp", "Final", "proxy", 21_504, 310_720),
+    ];
+    rows.iter()
+        .enumerate()
+        .map(|(i, (host, ip, port, network, rule, payload, up, down))| ConnectionRecord {
+            id: format!("demo-conn-{}", i + 1),
+            chains: vec!["proxy".into(), tag(i)],
+            upload: *up,
+            download: *down,
+            host: (*host).into(),
+            destination_ip: (*ip).into(),
+            destination_port: *port,
+            network: (*network).into(),
+            rule: (*rule).into(),
+            rule_payload: (*payload).into(),
+            start: format!("{}Z", now - 30 - i as i64 * 45),
+            process: if i == 5 { "updater".into() } else { "demo-app".into() },
+        })
+        .collect()
+}
+
+/// Synthetic Clash API proxy groups for the demo.
+pub fn demo_proxy_groups(profiles: &[Profile]) -> Vec<ProxyGroup> {
+    let delays = demo_delays(profiles);
+    let delay_of = |id: &str| {
+        delays.iter().find_map(|(pid, d)| match d {
+            DemoDelay::Ok(ms) if pid == id => Some(*ms),
+            _ => None,
+        })
+    };
+    let all: Vec<String> = profiles.iter().map(|p| p.id.clone()).collect();
+    let make_member = |p: &Profile, now: bool| ProxyMember {
+        name: p.id.clone(),
+        kind: p.protocol.tag().to_string(),
+        now,
+        alive: Some(delay_of(&p.id).is_some()),
+        delay_ms: delay_of(&p.id),
+    };
+    let proxy = ProxyGroup {
+        name: "proxy".into(),
+        kind: "Selector".into(),
+        now: profiles.first().map(|p| p.id.clone()).unwrap_or_default(),
+        all: all.clone(),
+        members: profiles
+            .iter()
+            .enumerate()
+            .map(|(i, p)| make_member(p, i == 0))
+            .collect(),
+    };
+    let auto_members: Vec<&Profile> = profiles.iter().take(5).collect();
+    let auto_now = auto_members
+        .iter()
+        .min_by_key(|p| delay_of(&p.id).unwrap_or(u32::MAX))
+        .map(|p| p.id.clone())
+        .unwrap_or_default();
+    let auto = ProxyGroup {
+        name: "Auto · url-test".into(),
+        kind: "URLTest".into(),
+        now: auto_now.clone(),
+        all: auto_members.iter().map(|p| p.id.clone()).collect(),
+        members: auto_members
+            .iter()
+            .map(|p| make_member(p, p.id == auto_now))
+            .collect(),
+    };
+    vec![proxy, auto]
 }
 
 #[cfg(test)]

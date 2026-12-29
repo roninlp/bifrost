@@ -7,13 +7,19 @@
 //! config files and free ports, leaving a live engine untouched.
 
 use crate::config::{
-    PoolOptions, SingleOptions, build_singbox_pool, build_singbox_single, build_xray_single,
-    sing_box_supported, xray_required, xray_supported,
+    PoolOptions, SingleOptions, build_custom_runtime_config, build_singbox_pool_with_groups,
+    build_singbox_pool_with_settings, build_singbox_single_with_settings,
+    build_singbox_single_with_template, build_singbox_tun_frontend_config, build_xray_config,
+    build_xray_config_with_settings, sing_box_supported, xray_required, xray_supported,
 };
-use crate::model::{Profile, Settings};
+use crate::measure::{
+    SpeedSample, UdpTarget, measure_download_speed, page_size_bytes_from_kb, parse_udp_target,
+    socks5_udp_probe,
+};
+use crate::model::{CoreChoice, PolicyGroup, Profile, Settings};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -101,6 +107,10 @@ pub struct Traffic {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineEvent {
     Traffic(Traffic),
+    /// Per-chain (outbound tag/remark) traffic deltas from `/connections`.
+    ProfileTraffic(Vec<(String, u64, u64)>),
+    /// Live active connection records from `/connections` (sing-box pool only).
+    Connections(Vec<ConnectionRecord>),
     Exited { message: String },
 }
 
@@ -123,7 +133,7 @@ pub struct PoolHandleInfo {
 
 /// Options for [`real_test`].
 pub struct RealTestOptions<'a> {
-    /// Worker count; 0 picks the default (12 for sing-box, 6 for Xray).
+    /// Worker count; 0 uses `Settings::real_test_concurrency`.
     pub concurrency: usize,
     pub on_result: &'a (dyn Fn(&str, Result<u32, String>) + Send + Sync),
 }
@@ -137,12 +147,50 @@ impl<'a> RealTestOptions<'a> {
     }
 }
 
+/// One active connection reported by the Clash API `/connections` endpoint.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConnectionRecord {
+    pub id: String,
+    pub chains: Vec<String>,
+    pub upload: u64,
+    pub download: u64,
+    pub host: String,
+    pub destination_ip: String,
+    pub destination_port: u16,
+    pub network: String,
+    pub rule: String,
+    pub rule_payload: String,
+    pub start: String,
+    pub process: String,
+}
+
+/// One member of a Clash API proxy group.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProxyMember {
+    pub name: String,
+    pub kind: String,
+    pub now: bool,
+    pub alive: Option<bool>,
+    pub delay_ms: Option<u32>,
+}
+
+/// A selectable/url-test/fallback/load-balance proxy group from Clash API `/proxies`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProxyGroup {
+    pub name: String,
+    pub kind: String,
+    pub now: String,
+    pub all: Vec<String>,
+    pub members: Vec<ProxyMember>,
+}
+
 /// Raw cumulative counters from the Clash API.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConnectionTotals {
     pub upload_total: u64,
     pub download_total: u64,
     pub connections: u32,
+    pub records: Vec<ConnectionRecord>,
 }
 
 // ---------------------------------------------------------------------------
@@ -365,7 +413,201 @@ fn tail_of_file(path: &Path, lines: usize) -> String {
     }
 }
 
-/// Clash API `GET /connections`, parsed into cumulative totals.
+/// Read at most `max_lines` and `max_bytes` from the end of a core log file safely.
+/// Returns an empty string when the file does not exist; invalid UTF-8 is replaced.
+pub fn read_log_tail(
+    path: &Path,
+    max_lines: usize,
+    max_bytes: usize,
+) -> Result<String, String> {
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => return Err(format!("could not open core log: {e}")),
+    };
+    if meta.is_dir() {
+        return Err("core log path is a directory".to_string());
+    }
+    let limit = max_bytes.max(1024) as u64;
+    let mut f = File::open(path).map_err(|e| format!("could not open core log: {e}"))?;
+    let mut start = 0u64;
+    if meta.len() > limit {
+        use std::io::Seek;
+        start = meta.len() - limit;
+        f.seek(io::SeekFrom::Start(start))
+            .map_err(|e| format!("could not read core log: {e}"))?;
+    }
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf)
+        .map_err(|e| format!("could not read core log: {e}"))?;
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if start > 0
+        && let Some(pos) = text.find('\n')
+    {
+        text = text[pos + 1..].to_string();
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let max_lines = max_lines.max(1);
+    let tail_start = lines.len().saturating_sub(max_lines);
+    Ok(lines[tail_start..].join("\n"))
+}
+
+/// Truncate a core log file (used by the Clear logs action). Missing files are ignored.
+pub fn clear_log_file(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let parent = path.parent();
+    if let Some(parent) = parent {
+        fs::create_dir_all(parent).map_err(|e| format!("could not open log folder: {e}"))?;
+    }
+    let f = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .map_err(|e| format!("could not clear core log: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    drop(f);
+    Ok(())
+}
+
+/// Filter log lines by a regular expression (case-insensitive). Invalid patterns fall back to a
+/// literal case-insensitive substring match and return the regex error for an inline warning.
+pub fn filter_log_lines(lines: &[String], pattern: &str) -> (Vec<String>, Option<String>) {
+    let pat = pattern.trim();
+    if pat.is_empty() {
+        return (lines.to_vec(), None);
+    }
+    match regex::RegexBuilder::new(pat).case_insensitive(true).build() {
+        Ok(re) => (
+            lines.iter().filter(|l| re.is_match(l)).cloned().collect(),
+            None,
+        ),
+        Err(e) => {
+            let needle = pat.to_lowercase();
+            (
+                lines
+                    .iter()
+                    .filter(|l| l.to_lowercase().contains(&needle))
+                    .cloned()
+                    .collect(),
+                Some(format!("Invalid regex — matching literally ({e})")),
+            )
+        }
+    }
+}
+
+/// Parse a Clash API `/connections` JSON body into totals and per-connection
+/// records (chains, upload/download counters).
+pub fn parse_connections_body(body: &str) -> Result<ConnectionTotals, EngineError> {
+    let value: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| EngineError::Http(short(&e.to_string(), 120)))?;
+    let upload_total = value
+        .get("uploadTotal")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let download_total = value
+        .get("downloadTotal")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let mut records = Vec::new();
+    if let Some(items) = value.get("connections").and_then(|v| v.as_array()) {
+        for (idx, item) in items.iter().enumerate() {
+            let id = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("conn-{idx}"));
+            let chains = item
+                .get("chains")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let upload = item.get("upload").and_then(|v| v.as_u64()).unwrap_or(0);
+            let download = item.get("download").and_then(|v| v.as_u64()).unwrap_or(0);
+            let metadata = item.get("metadata");
+            let meta_str = |key: &str| -> String {
+                metadata
+                    .and_then(|m| m.get(key))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            };
+            let host = meta_str("host");
+            let destination_ip = meta_str("destinationIP");
+            let mut destination_port = metadata
+                .and_then(|m| m.get("destinationPort"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            if destination_port == 0 {
+                destination_port = metadata
+                    .and_then(|m| m.get("destinationPort"))
+                    .and_then(|v| v.as_str())
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+            }
+            let destination_port = u16::try_from(destination_port).unwrap_or(0);
+            let network = meta_str("network");
+            let process = {
+                let p = meta_str("process");
+                if p.is_empty() { meta_str("processPath") } else { p }
+            };
+            let rule = item
+                .get("rule")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let rule_payload = item
+                .get("rulePayload")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let start = item
+                .get("start")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            records.push(ConnectionRecord {
+                id,
+                chains,
+                upload,
+                download,
+                host,
+                destination_ip,
+                destination_port,
+                network,
+                rule,
+                rule_payload,
+                start,
+                process,
+            });
+        }
+    }
+    let connections = records.len() as u32;
+    Ok(ConnectionTotals {
+        upload_total,
+        download_total,
+        connections,
+        records,
+    })
+}
+
+/// Clash API `GET /connections`, parsed into cumulative totals and connection
+/// records.
 pub fn read_connections(api_port: u16) -> Result<ConnectionTotals, EngineError> {
     let client = http_client(Duration::from_millis(800));
     let url = format!("http://127.0.0.1:{api_port}/connections");
@@ -382,33 +624,197 @@ pub fn read_connections(api_port: u16) -> Result<ConnectionTotals, EngineError> 
     let body = resp
         .text()
         .map_err(|e| EngineError::Http(short(&e.to_string(), 120)))?;
-    let value: serde_json::Value =
-        serde_json::from_str(&body).map_err(|e| EngineError::Http(short(&e.to_string(), 120)))?;
-    let upload_total = value
-        .get("uploadTotal")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let download_total = value
-        .get("downloadTotal")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let connections = value
-        .get("connections")
-        .and_then(|v| v.as_array())
-        .map(|a| a.len() as u32)
-        .unwrap_or(0);
-    Ok(ConnectionTotals {
-        upload_total,
-        download_total,
-        connections,
-    })
+    parse_connections_body(&body)
 }
 
-/// Switch the `proxy` selector in the sing-box Clash API.
-pub fn clash_switch(api_port: u16, tag: &str) -> Result<(), EngineError> {
+/// Parse a Clash API `/proxies` JSON body into proxy groups (entries with an `all` list).
+pub fn parse_proxies_body(body: &str) -> Result<Vec<ProxyGroup>, EngineError> {
+    let value: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| EngineError::Http(short(&e.to_string(), 120)))?;
+    let map = value
+        .get("proxies")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| EngineError::Http("proxies object missing".to_string()))?;
+    let mut groups = Vec::new();
+    for (name, entry) in map {
+        let Some(all) = entry.get("all").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let names: Vec<String> = all
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        if names.is_empty() {
+            continue;
+        }
+        let kind = entry
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Selector")
+            .to_string();
+        let now = entry
+            .get("now")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let mut members = Vec::new();
+        for member_name in &names {
+            let member = map.get(member_name);
+            let delay_ms = member
+                .and_then(|m| m.get("history"))
+                .and_then(|h| h.as_array())
+                .and_then(|h| h.last())
+                .and_then(|last| last.get("delay"))
+                .and_then(|d| d.as_u64())
+                .and_then(|d| u32::try_from(d).ok());
+            members.push(ProxyMember {
+                name: member_name.clone(),
+                kind: member
+                    .and_then(|m| m.get("type"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                now: member_name == &now,
+                alive: member.and_then(|m| m.get("alive")).and_then(|v| v.as_bool()),
+                delay_ms,
+            });
+        }
+        groups.push(ProxyGroup {
+            name: name.clone(),
+            kind,
+            now,
+            all: names,
+            members,
+        });
+    }
+    groups.sort_by(|a, b| {
+        let rank = |k: &str| match k {
+            "Selector" => 0,
+            "URLTest" => 1,
+            "Fallback" => 2,
+            _ => 3,
+        };
+        rank(&a.kind)
+            .cmp(&rank(&b.kind))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(groups)
+}
+
+/// Clash API `GET /proxies`, parsed into proxy groups.
+pub fn read_proxies(api_port: u16) -> Result<Vec<ProxyGroup>, EngineError> {
+    let client = http_client(Duration::from_millis(800));
+    let url = format!("http://127.0.0.1:{api_port}/proxies");
+    let resp = client
+        .get(&url)
+        .send()
+        .map_err(|e| EngineError::Http(short(&e.to_string(), 120)))?;
+    if !resp.status().is_success() {
+        return Err(EngineError::Http(format!(
+            "HTTP {}",
+            resp.status().as_u16()
+        )));
+    }
+    let body = resp
+        .text()
+        .map_err(|e| EngineError::Http(short(&e.to_string(), 120)))?;
+    parse_proxies_body(&body)
+}
+
+/// Close one active connection via Clash API `DELETE /connections/:id`.
+pub fn close_connection(api_port: u16, id: &str) -> Result<(), EngineError> {
+    let id = id.trim();
+    if id.is_empty() {
+        return Err(EngineError::Http("connection id is empty".to_string()));
+    }
+    let enc_id = utf8_percent_encode(id, NON_ALPHANUMERIC).to_string();
     let client = http_client(Duration::from_secs(3));
-    let url = format!("http://127.0.0.1:{api_port}/proxies/proxy");
-    let body = serde_json::to_string(&json!({ "name": tag }))
+    let url = format!("http://127.0.0.1:{api_port}/connections/{enc_id}");
+    let resp = client
+        .delete(&url)
+        .send()
+        .map_err(|e| EngineError::Http(short(&e.to_string(), 120)))?;
+    let status = resp.status();
+    if status.is_success() {
+        Ok(())
+    } else {
+        Err(EngineError::Http(format!(
+            "close connection failed: HTTP {}",
+            status.as_u16()
+        )))
+    }
+}
+
+/// Close every active connection via Clash API `DELETE /connections`.
+pub fn close_all_connections(api_port: u16) -> Result<(), EngineError> {
+    let client = http_client(Duration::from_secs(3));
+    let url = format!("http://127.0.0.1:{api_port}/connections");
+    let resp = client
+        .delete(&url)
+        .send()
+        .map_err(|e| EngineError::Http(short(&e.to_string(), 120)))?;
+    let status = resp.status();
+    if status.is_success() {
+        Ok(())
+    } else {
+        Err(EngineError::Http(format!(
+            "close all connections failed: HTTP {}",
+            status.as_u16()
+        )))
+    }
+}
+
+/// Compute per-chain byte deltas since the previous poll.
+///
+/// `prev` maps connection id -> last seen `(upload, download)`; it is updated
+/// in place and closed connections are dropped. Each connection's delta is
+/// attributed to every chain entry except reserved selector/direct tags so the
+/// backend can match tags/remarks to profiles. Returns `(chain, up, down)`.
+pub fn diff_chain_traffic(
+    prev: &mut HashMap<String, (u64, u64)>,
+    records: &[ConnectionRecord],
+) -> Vec<(String, u64, u64)> {
+    let mut current = HashMap::new();
+    let mut per_chain: Vec<(String, u64, u64)> = Vec::new();
+    for rec in records {
+        current.insert(rec.id.clone(), (rec.upload, rec.download));
+        let (pu, pd) = prev.get(&rec.id).copied().unwrap_or((0, 0));
+        let du = rec.upload.saturating_sub(pu);
+        let dd = rec.download.saturating_sub(pd);
+        if du == 0 && dd == 0 {
+            continue;
+        }
+        for chain in &rec.chains {
+            let tag = chain.trim();
+            if tag.is_empty()
+                || tag.eq_ignore_ascii_case("proxy")
+                || tag.eq_ignore_ascii_case("direct")
+                || tag.eq_ignore_ascii_case("reject")
+                || tag.eq_ignore_ascii_case("block")
+            {
+                continue;
+            }
+            if let Some(entry) = per_chain.iter_mut().find(|e| e.0 == tag) {
+                entry.1 = entry.1.saturating_add(du);
+                entry.2 = entry.2.saturating_add(dd);
+            } else {
+                per_chain.push((tag.to_string(), du, dd));
+            }
+        }
+    }
+    *prev = current;
+    per_chain
+}
+
+/// Switch a member of the named proxy group/selector in the Clash API
+/// (`PUT /proxies/<group>`); defaults to the pool `proxy` selector.
+pub fn switch_proxy(api_port: u16, group: &str, member: &str) -> Result<(), EngineError> {
+    let group = group.trim();
+    let group = if group.is_empty() { "proxy" } else { group };
+    let enc_group = utf8_percent_encode(group, NON_ALPHANUMERIC).to_string();
+    let client = http_client(Duration::from_secs(3));
+    let url = format!("http://127.0.0.1:{api_port}/proxies/{enc_group}");
+    let body = serde_json::to_string(&json!({ "name": member }))
         .map_err(|e| EngineError::Http(e.to_string()))?;
     let resp = client
         .put(&url)
@@ -426,6 +832,11 @@ pub fn clash_switch(api_port: u16, tag: &str) -> Result<(), EngineError> {
         status.as_u16(),
         short(&body, 160)
     )))
+}
+
+/// Switch the `proxy` selector in the sing-box Clash API.
+pub fn clash_switch(api_port: u16, tag: &str) -> Result<(), EngineError> {
+    switch_proxy(api_port, "proxy", tag)
 }
 
 /// Clash API delay test for a single outbound tag.
@@ -474,12 +885,18 @@ pub struct Engine {
     run_dir: PathBuf,
     log_file: PathBuf,
     child: Arc<Mutex<Option<Child>>>,
+    /// Auxiliary companion processes (for example the sing-box TUN front-end
+    /// used by the Xray route-only integration). Killed by `stop()`.
+    extra_children: Vec<Child>,
+    /// TUN interface whose system DNS was redirected to the gateway.
+    tun_dns_interface: Option<String>,
     monitor_stop: Option<Arc<AtomicBool>>,
     monitor: Option<JoinHandle<()>>,
     kind: Option<CoreKind>,
     pool: bool,
     mixed_port: Option<u16>,
     api_port: Option<u16>,
+    log_to_file: bool,
 }
 
 impl Engine {
@@ -488,13 +905,25 @@ impl Engine {
             run_dir: run_dir.into(),
             log_file: log_file.into(),
             child: Arc::new(Mutex::new(None)),
+            extra_children: Vec::new(),
+            tun_dns_interface: None,
             monitor_stop: None,
             monitor: None,
             kind: None,
             pool: false,
             mixed_port: None,
             api_port: None,
+            log_to_file: true,
         }
+    }
+
+    /// Whether child stdout/stderr is written to `logs/core.log` (off redirects to null).
+    pub fn set_log_to_file(&mut self, on: bool) {
+        self.log_to_file = on;
+    }
+
+    pub fn log_to_file(&self) -> bool {
+        self.log_to_file
     }
 
     pub fn run_dir(&self) -> &Path {
@@ -559,16 +988,134 @@ impl Engine {
         args: &[&std::ffi::OsStr],
         label: &str,
     ) -> Result<Child, EngineError> {
-        let log = self.truncate_log()?;
-        let log_err = log.try_clone()?;
         let mut cmd = Command::new(bin);
         cmd.args(args)
             .current_dir(&self.run_dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log))
-            .stderr(Stdio::from(log_err));
+            .stdin(Stdio::null());
+        if self.log_to_file {
+            let log = self.truncate_log()?;
+            let log_err = log.try_clone()?;
+            cmd.stdout(Stdio::from(log))
+                .stderr(Stdio::from(log_err));
+        } else {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+        if label == "xray" {
+            let geodir = self
+                .run_dir
+                .parent()
+                .map(|p| p.join("geo"))
+                .unwrap_or_else(|| self.run_dir.join("geo"));
+            if geodir.is_dir() {
+                cmd.env("XRAY_LOCATION_ASSET", &geodir);
+            }
+        }
         cmd.spawn()
             .map_err(|e| EngineError::StartFailed(format!("failed to start {label}: {e}")))
+    }
+
+    fn spawn_aux_core(
+        &self,
+        bin: &Path,
+        args: &[&std::ffi::OsStr],
+        label: &str,
+    ) -> Result<Child, EngineError> {
+        let mut cmd = Command::new(bin);
+        cmd.args(args)
+            .current_dir(&self.run_dir)
+            .stdin(Stdio::null());
+        if self.log_to_file {
+            if let Some(parent) = self.log_file.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let log = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.log_file)?;
+            let log_err = log.try_clone()?;
+            cmd.stdout(Stdio::from(log)).stderr(Stdio::from(log_err));
+        } else {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+        cmd.spawn()
+            .map_err(|e| EngineError::StartFailed(format!("failed to start {label}: {e}")))
+    }
+
+    /// Apply the optional "auto system DNS to gateway" platform hook.
+    fn configure_tun_platform(&mut self, settings: &Settings) {
+        if !settings.tun.enabled {
+            return;
+        }
+        if !settings.tun.auto_system_dns
+            || crate::tun::canonical_dns_mode(&settings.tun.dns_mode) != "gateway"
+        {
+            return;
+        }
+        let Some(gateway) = crate::tun::gateway_address(&settings.tun) else {
+            return;
+        };
+        let iface = settings.tun.interface_name.trim().to_string();
+        if crate::tun_platform::apply_system_dns(&iface, &gateway, true).is_ok() {
+            self.tun_dns_interface = Some(iface);
+        }
+    }
+
+    /// Start the companion sing-box TUN front-end for the `xray_route_only`
+    /// integration, forwarding all TUN traffic to `mixed_port` over SOCKS5.
+    pub fn start_tun_frontend(
+        &mut self,
+        settings: &Settings,
+        mixed_port: u16,
+        sing_box_bin: &Path,
+        timeout: Duration,
+    ) -> Result<(), EngineError> {
+        // Reuse an already-live front-end (for example when switching nodes in
+        // an existing sing-box pool without restarting the engine).
+        if self
+            .extra_children
+            .iter_mut()
+            .any(|ch| matches!(ch.try_wait(), Ok(None)))
+        {
+            return Ok(());
+        }
+        let config = build_singbox_tun_frontend_config(settings, mixed_port)
+            .map_err(|e| EngineError::StartFailed(e.to_string()))?;
+        fs::create_dir_all(&self.run_dir)?;
+        let config_path = self.run_dir.join("tun-frontend.json");
+        let bytes = serde_json::to_vec_pretty(&config).map_err(io::Error::other)?;
+        write_private(&config_path, &bytes)?;
+        let args = [
+            std::ffi::OsStr::new("run"),
+            std::ffi::OsStr::new("-c"),
+            config_path.as_os_str(),
+        ];
+        let child = self.spawn_aux_core(sing_box_bin, &args, "sing-box TUN front-end")?;
+        self.extra_children.push(child);
+        // TUN creation has no TCP readiness probe; watch briefly so permission
+        // errors and config rejections surface as connection failures.
+        let wait = timeout.min(Duration::from_millis(800));
+        let deadline = Instant::now() + wait;
+        loop {
+            if let Some(ch) = self.extra_children.last_mut() {
+                match ch.try_wait() {
+                    Ok(Some(status)) => {
+                        let _ = self.extra_children.pop();
+                        let tail = tail_of_file(&self.log_file, 8);
+                        return Err(EngineError::StartFailed(format!(
+                            "sing-box TUN front-end exited early ({status}): {tail}"
+                        )));
+                    }
+                    Ok(None) => {}
+                    Err(_) => {}
+                }
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        self.configure_tun_platform(settings);
+        Ok(())
     }
 
     /// Start the sing-box pool with a selector + Clash API and attach a
@@ -581,6 +1128,66 @@ impl Engine {
         timeout: Duration,
         on_event: Box<dyn Fn(EngineEvent) + Send + Sync>,
     ) -> Result<PoolHandleInfo, EngineError> {
+        self.start_pool_with_groups(profiles, &[], opts, None, sing_box_bin, timeout, on_event)
+    }
+
+    /// Pool starter with policy groups and an optional config template.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_pool_with_groups(
+        &mut self,
+        profiles: &[Profile],
+        groups: &[PolicyGroup],
+        opts: &PoolOptions<'_>,
+        template: Option<&str>,
+        sing_box_bin: &Path,
+        timeout: Duration,
+        on_event: Box<dyn Fn(EngineEvent) + Send + Sync>,
+    ) -> Result<PoolHandleInfo, EngineError> {
+        self.start_pool_with_groups_inner(
+            profiles, groups, opts, template, None, sing_box_bin, timeout, on_event,
+        )
+    }
+
+    /// Pool starter applying connection/tuning settings.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_pool_with_groups_settings(
+        &mut self,
+        profiles: &[Profile],
+        groups: &[PolicyGroup],
+        opts: &PoolOptions<'_>,
+        template: Option<&str>,
+        settings: &Settings,
+        sing_box_bin: &Path,
+        timeout: Duration,
+        on_event: Box<dyn Fn(EngineEvent) + Send + Sync>,
+    ) -> Result<PoolHandleInfo, EngineError> {
+        self.start_pool_with_groups_inner(
+            profiles,
+            groups,
+            opts,
+            template,
+            Some(settings),
+            sing_box_bin,
+            timeout,
+            on_event,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_pool_with_groups_inner(
+        &mut self,
+        profiles: &[Profile],
+        groups: &[PolicyGroup],
+        opts: &PoolOptions<'_>,
+        template: Option<&str>,
+        settings: Option<&Settings>,
+        sing_box_bin: &Path,
+        timeout: Duration,
+        on_event: Box<dyn Fn(EngineEvent) + Send + Sync>,
+    ) -> Result<PoolHandleInfo, EngineError> {
+        if let Some(settings) = settings {
+            self.log_to_file = settings.log.to_file;
+        }
         self.stop();
         if opts.mixed_port == opts.api_port {
             return Err(EngineError::StartFailed(
@@ -593,8 +1200,13 @@ impl Engine {
         if !port_free(opts.api_port) {
             return Err(EngineError::PortInUse(opts.api_port));
         }
-        let config = build_singbox_pool(profiles, opts)
-            .map_err(|e| EngineError::StartFailed(e.to_string()))?;
+        let config = match settings {
+            Some(settings) => {
+                build_singbox_pool_with_settings(profiles, groups, opts, template, settings)
+            }
+            None => build_singbox_pool_with_groups(profiles, groups, opts, template),
+        }
+        .map_err(|e| EngineError::StartFailed(e.to_string()))?;
         fs::create_dir_all(&self.run_dir)?;
         let config_path = self.run_dir.join("sing-box.json");
         let bytes = serde_json::to_vec_pretty(&config).map_err(io::Error::other)?;
@@ -655,6 +1267,11 @@ impl Engine {
                 EngineError::StartFailed(format!("failed to spawn monitor: {e}"))
             })?;
         self.monitor = Some(handle);
+        if let Some(settings) = settings
+            && settings.tun.native_singbox()
+        {
+            self.configure_tun_platform(settings);
+        }
 
         Ok(PoolHandleInfo {
             pid,
@@ -673,12 +1290,64 @@ impl Engine {
         sing_box_bin: &Path,
         timeout: Duration,
     ) -> Result<PoolHandleInfo, EngineError> {
+        self.start_singbox_single_with_template(profile, opts, None, sing_box_bin, timeout)
+    }
+
+    /// Single-profile sing-box starter with an optional config template.
+    pub fn start_singbox_single_with_template(
+        &mut self,
+        profile: &Profile,
+        opts: &SingleOptions,
+        template: Option<&str>,
+        sing_box_bin: &Path,
+        timeout: Duration,
+    ) -> Result<PoolHandleInfo, EngineError> {
+        self.start_singbox_single_inner(profile, opts, template, None, sing_box_bin, timeout)
+    }
+
+    /// Single-profile sing-box starter applying connection/tuning settings.
+    pub fn start_singbox_single_with_settings(
+        &mut self,
+        profile: &Profile,
+        opts: &SingleOptions,
+        template: Option<&str>,
+        settings: &Settings,
+        sing_box_bin: &Path,
+        timeout: Duration,
+    ) -> Result<PoolHandleInfo, EngineError> {
+        self.start_singbox_single_inner(
+            profile,
+            opts,
+            template,
+            Some(settings),
+            sing_box_bin,
+            timeout,
+        )
+    }
+
+    fn start_singbox_single_inner(
+        &mut self,
+        profile: &Profile,
+        opts: &SingleOptions,
+        template: Option<&str>,
+        settings: Option<&Settings>,
+        sing_box_bin: &Path,
+        timeout: Duration,
+    ) -> Result<PoolHandleInfo, EngineError> {
+        if let Some(settings) = settings {
+            self.log_to_file = settings.log.to_file;
+        }
         self.stop();
         if !port_free(opts.mixed_port) {
             return Err(EngineError::PortInUse(opts.mixed_port));
         }
-        let config = build_singbox_single(profile, opts)
-            .map_err(|e| EngineError::StartFailed(e.to_string()))?;
+        let config = match settings {
+            Some(settings) => {
+                build_singbox_single_with_settings(profile, opts, template, settings)
+            }
+            None => build_singbox_single_with_template(profile, opts, template),
+        }
+        .map_err(|e| EngineError::StartFailed(e.to_string()))?;
         fs::create_dir_all(&self.run_dir)?;
         let config_path = self.run_dir.join("sing-box-single.json");
         let bytes = serde_json::to_vec_pretty(&config).map_err(io::Error::other)?;
@@ -725,6 +1394,11 @@ impl Engine {
         self.pool = false;
         self.mixed_port = Some(opts.mixed_port);
         self.api_port = None;
+        if let Some(settings) = settings
+            && settings.tun.native_singbox()
+        {
+            self.configure_tun_platform(settings);
+        }
         Ok(PoolHandleInfo {
             pid,
             mixed_port: opts.mixed_port,
@@ -741,12 +1415,97 @@ impl Engine {
         xray_bin: &Path,
         timeout: Duration,
     ) -> Result<(), EngineError> {
+        self.start_xray_config(
+            profile,
+            std::slice::from_ref(profile),
+            &[],
+            opts,
+            None,
+            xray_bin,
+            timeout,
+        )
+    }
+
+    /// Start Xray with chain/policy-group/template support.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_xray_config(
+        &mut self,
+        profile: &Profile,
+        all_profiles: &[Profile],
+        groups: &[PolicyGroup],
+        opts: &SingleOptions,
+        template: Option<&str>,
+        xray_bin: &Path,
+        timeout: Duration,
+    ) -> Result<(), EngineError> {
+        self.start_xray_config_inner(
+            profile,
+            all_profiles,
+            groups,
+            opts,
+            template,
+            None,
+            xray_bin,
+            timeout,
+        )
+    }
+
+    /// Start Xray applying connection/tuning settings.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_xray_config_with_settings(
+        &mut self,
+        profile: &Profile,
+        all_profiles: &[Profile],
+        groups: &[PolicyGroup],
+        opts: &SingleOptions,
+        template: Option<&str>,
+        settings: &Settings,
+        xray_bin: &Path,
+        timeout: Duration,
+    ) -> Result<(), EngineError> {
+        self.start_xray_config_inner(
+            profile,
+            all_profiles,
+            groups,
+            opts,
+            template,
+            Some(settings),
+            xray_bin,
+            timeout,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_xray_config_inner(
+        &mut self,
+        profile: &Profile,
+        all_profiles: &[Profile],
+        groups: &[PolicyGroup],
+        opts: &SingleOptions,
+        template: Option<&str>,
+        settings: Option<&Settings>,
+        xray_bin: &Path,
+        timeout: Duration,
+    ) -> Result<(), EngineError> {
+        if let Some(settings) = settings {
+            self.log_to_file = settings.log.to_file;
+        }
         self.stop();
         if !port_free(opts.mixed_port) {
             return Err(EngineError::PortInUse(opts.mixed_port));
         }
-        let config = build_xray_single(profile, opts)
-            .map_err(|e| EngineError::StartFailed(e.to_string()))?;
+        let config = match settings {
+            Some(settings) => build_xray_config_with_settings(
+                profile,
+                all_profiles,
+                groups,
+                opts,
+                template,
+                settings,
+            ),
+            None => build_xray_config(profile, all_profiles, groups, opts, template),
+        }
+        .map_err(|e| EngineError::StartFailed(e.to_string()))?;
         fs::create_dir_all(&self.run_dir)?;
         let config_path = self.run_dir.join("xray.json");
         let bytes = serde_json::to_vec_pretty(&config).map_err(io::Error::other)?;
@@ -795,6 +1554,76 @@ impl Engine {
         Ok(())
     }
 
+    /// Start a raw/full custom config profile on `core` (sing-box or Xray).
+    /// The config is normalized to listen on `opts.mixed_port`.
+    pub fn start_custom(
+        &mut self,
+        profile: &Profile,
+        core: CoreKind,
+        opts: &SingleOptions,
+        template: Option<&str>,
+        bin: &Path,
+        timeout: Duration,
+    ) -> Result<(), EngineError> {
+        self.stop();
+        if !port_free(opts.mixed_port) {
+            return Err(EngineError::PortInUse(opts.mixed_port));
+        }
+        let choice = match core {
+            CoreKind::SingBox => CoreChoice::SingBox,
+            CoreKind::Xray => CoreChoice::Xray,
+        };
+        let config = build_custom_runtime_config(profile, choice, opts.mixed_port, template)
+            .map_err(|e| EngineError::StartFailed(e.to_string()))?;
+        fs::create_dir_all(&self.run_dir)?;
+        let config_path = self.run_dir.join("custom.json");
+        let bytes = serde_json::to_vec_pretty(&config).map_err(io::Error::other)?;
+        write_private(&config_path, &bytes)?;
+        let args = [
+            std::ffi::OsStr::new("run"),
+            std::ffi::OsStr::new("-c"),
+            config_path.as_os_str(),
+        ];
+        let child = self.spawn_core(bin, &args, core.label())?;
+        *lock(&self.child) = Some(child);
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            {
+                let mut guard = lock(&self.child);
+                if let Some(ch) = guard.as_mut()
+                    && let Ok(Some(status)) = ch.try_wait()
+                {
+                    drop(guard);
+                    let tail = tail_of_file(&self.log_file, 8);
+                    self.stop();
+                    return Err(EngineError::StartFailed(format!(
+                        "{} exited early ({status}): {tail}",
+                        core.label()
+                    )));
+                }
+            }
+            if tcp_open(opts.mixed_port) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let tail = tail_of_file(&self.log_file, 8);
+                self.stop();
+                return Err(EngineError::StartFailed(format!(
+                    "timed out waiting for {}: {tail}",
+                    core.label()
+                )));
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        self.kind = Some(core);
+        self.pool = false;
+        self.mixed_port = Some(opts.mixed_port);
+        self.api_port = None;
+        Ok(())
+    }
+
     /// Switch the live sing-box selector (`PUT /proxies/proxy`).
     pub fn pool_switch(&self, api_port: u16, tag: &str) -> Result<(), EngineError> {
         clash_switch(api_port, tag)
@@ -809,6 +1638,13 @@ impl Engine {
         if let Some(mut ch) = child {
             let _ = ch.kill();
             let _ = ch.wait();
+        }
+        for mut ch in self.extra_children.drain(..) {
+            let _ = ch.kill();
+            let _ = ch.wait();
+        }
+        if let Some(iface) = self.tun_dns_interface.take() {
+            let _ = crate::tun_platform::apply_system_dns(&iface, "", false);
         }
         if let Some(handle) = self.monitor.take() {
             let _ = handle.join();
@@ -836,6 +1672,7 @@ fn monitor_loop(
         return;
     }
     let mut prev: Option<(Instant, u64, u64)> = None;
+    let mut prev_conn: HashMap<String, (u64, u64)> = HashMap::new();
     loop {
         // Interruptible 1 s wait so stop() returns promptly.
         let mut remaining = Duration::from_millis(1000);
@@ -914,6 +1751,9 @@ fn monitor_loop(
                 total_down: totals.download_total,
                 connections: totals.connections,
             }));
+            on_event(EngineEvent::Connections(totals.records.clone()));
+            let deltas = diff_chain_traffic(&mut prev_conn, &totals.records);
+            on_event(EngineEvent::ProfileTraffic(deltas));
         }
     }
 }
@@ -1042,6 +1882,22 @@ where
     }
 }
 
+/// Clone settings for a transient probe core: keep outbound tuning/DNS/routing
+/// choices, but strip features that would conflict with a live engine (TUN,
+/// extra inbound ports, shared cache file).
+fn probe_settings(settings: &Settings) -> Settings {
+    let mut s = settings.clone();
+    s.tun.enabled = false;
+    s.routing.second_port = 0;
+    s.routing.lan_port = 0;
+    s.routing.rules.clear();
+    s.routing.default_outbound = "proxy".to_string();
+    s.routing.custom_ruleset_path_singbox.clear();
+    s.routing.custom_ruleset_path_xray.clear();
+    s.cache_file_enabled = false;
+    s
+}
+
 fn real_test_singbox(
     run_dir: &Path,
     bin: &Path,
@@ -1062,7 +1918,14 @@ fn real_test_singbox(
         active_tag: Some(&profiles[0].id),
         bypass_lan: false,
     };
-    let config = match build_singbox_pool(profiles, &opts) {
+    let probe = probe_settings(settings);
+    let config = match build_singbox_pool_with_settings(
+        profiles,
+        &[],
+        &opts,
+        probe.sing_box_template.as_deref(),
+        &probe,
+    ) {
         Ok(c) => c,
         Err(e) => {
             report_all(profiles, &e.to_string(), on_result);
@@ -1163,10 +2026,15 @@ fn real_test_singbox(
         report_all(profiles, &msg, on_result);
         return;
     }
-    let workers = if concurrency == 0 { 12 } else { concurrency }
-        .max(1)
-        .min(profiles.len());
+    let workers = if concurrency == 0 {
+        settings.real_test_concurrency.max(1) as usize
+    } else {
+        concurrency
+    }
+    .max(1)
+    .min(profiles.len());
     let next = AtomicUsize::new(0);
+    let test_url = settings.effective_real_test_url();
     thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
@@ -1175,13 +2043,8 @@ fn real_test_singbox(
                     let Some(profile) = profiles.get(idx) else {
                         break;
                     };
-                    let result = api_delay(
-                        api_port,
-                        &profile.id,
-                        &settings.test_url,
-                        settings.test_timeout_ms,
-                    )
-                    .map_err(|e| short(&e, 100));
+                    let result = api_delay(api_port, &profile.id, test_url, settings.test_timeout_ms)
+                        .map_err(|e| short(&e, 100));
                     on_result(&profile.id, result);
                 }
             });
@@ -1202,7 +2065,16 @@ fn xray_test_one(
     };
     let mixed_port = ports[0];
     let opts = SingleOptions { mixed_port };
-    let config = build_xray_single(profile, &opts).map_err(|e| short(&e.to_string(), 100))?;
+    let probe = probe_settings(settings);
+    let config = build_xray_config_with_settings(
+        profile,
+        std::slice::from_ref(profile),
+        &[],
+        &opts,
+        probe.xray_template.as_deref(),
+        &probe,
+    )
+    .map_err(|e| short(&e.to_string(), 100))?;
     let (config_path, log_path) = unique_test_paths(run_dir, "xray");
     let _ = fs::create_dir_all(run_dir);
     let bytes = serde_json::to_vec_pretty(&config).map_err(|_| "config error".to_string())?;
@@ -1231,16 +2103,22 @@ fn xray_test_one(
         }
     };
     drop(listeners);
-    let child = match Command::new(bin)
-        .arg("run")
+    let mut xcmd = Command::new(bin);
+    xcmd.arg("run")
         .arg("-c")
         .arg(&config_path)
         .current_dir(run_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
-        .stderr(Stdio::from(log_err))
-        .spawn()
-    {
+        .stderr(Stdio::from(log_err));
+    let geodir = run_dir
+        .parent()
+        .map(|p| p.join("geo"))
+        .unwrap_or_else(|| run_dir.join("geo"));
+    if geodir.is_dir() {
+        xcmd.env("XRAY_LOCATION_ASSET", &geodir);
+    }
+    let child = match xcmd.spawn() {
         Ok(c) => c,
         Err(_) => {
             let _ = fs::remove_file(&config_path);
@@ -1279,7 +2157,7 @@ fn xray_test_one(
         .build()
         .map_err(|_| "http client failed".to_string())?;
     let started = Instant::now();
-    let result = match client.get(&settings.test_url).send() {
+    let result = match client.get(settings.effective_real_test_url()).send() {
         Ok(resp) => {
             if resp.status().is_success() {
                 Ok(started.elapsed().as_millis().max(1) as u32)
@@ -1365,7 +2243,7 @@ pub fn real_test(
             }
             Ok(bin) => {
                 let workers = if opts.concurrency == 0 {
-                    6
+                    settings.real_test_concurrency.max(1) as usize
                 } else {
                     opts.concurrency
                 }
@@ -1408,6 +2286,344 @@ impl Engine {
     /// Does not stop or modify the live child process.
     pub fn real_test(&self, profiles: &[Profile], settings: &Settings, opts: RealTestOptions<'_>) {
         real_test(&self.run_dir, profiles, settings, opts);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Speed and UDP measurement batches (transient per-profile cores)
+
+struct TransientSingle {
+    _guard: ProcessGuard,
+    mixed_port: u16,
+}
+
+fn start_transient_single(
+    run_dir: &Path,
+    profile: &Profile,
+    settings: &Settings,
+    sing_box_bin: Option<&Path>,
+    xray_bin: Option<&Path>,
+) -> Result<TransientSingle, String> {
+    let core = if sing_box_supported(profile).is_ok() {
+        CoreKind::SingBox
+    } else if xray_required(profile) && xray_supported(profile).is_ok() {
+        CoreKind::Xray
+    } else {
+        return Err("unsupported".to_string());
+    };
+    let bin = match core {
+        CoreKind::SingBox => sing_box_bin.ok_or_else(|| "sing-box not found".to_string())?,
+        CoreKind::Xray => xray_bin.ok_or_else(|| "xray not found".to_string())?,
+    };
+    let Some((listeners, ports)) = reserve_ports(1) else {
+        return Err("no free local port".to_string());
+    };
+    let mixed_port = ports[0];
+    let opts = SingleOptions { mixed_port };
+    let probe = probe_settings(settings);
+    let config = match core {
+        CoreKind::SingBox => build_singbox_single_with_settings(
+            profile,
+            &opts,
+            probe.sing_box_template.as_deref(),
+            &probe,
+        ),
+        CoreKind::Xray => build_xray_config_with_settings(
+            profile,
+            std::slice::from_ref(profile),
+            &[],
+            &opts,
+            probe.xray_template.as_deref(),
+            &probe,
+        ),
+    }
+    .map_err(|e| short(&e.to_string(), 100))?;
+    fs::create_dir_all(run_dir).map_err(|_| "could not create run dir".to_string())?;
+    let (config_path, log_path) = unique_test_paths(run_dir, core.label());
+    let bytes = serde_json::to_vec_pretty(&config).map_err(|_| "config error".to_string())?;
+    if write_private(&config_path, &bytes).is_err() {
+        let _ = fs::remove_file(&config_path);
+        return Err("could not write test config".to_string());
+    }
+    let log = match OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&log_path)
+    {
+        Ok(f) => f,
+        Err(_) => {
+            let _ = fs::remove_file(&config_path);
+            return Err("could not write test log".to_string());
+        }
+    };
+    let log_err = match log.try_clone() {
+        Ok(f) => f,
+        Err(_) => {
+            let _ = fs::remove_file(&config_path);
+            let _ = fs::remove_file(&log_path);
+            return Err("could not write test log".to_string());
+        }
+    };
+    drop(listeners);
+    let mut cmd = Command::new(bin);
+    cmd.arg("run")
+        .arg("-c")
+        .arg(&config_path)
+        .current_dir(run_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(log_err));
+    if core == CoreKind::Xray {
+        let geodir = run_dir
+            .parent()
+            .map(|p| p.join("geo"))
+            .unwrap_or_else(|| run_dir.join("geo"));
+        if geodir.is_dir() {
+            cmd.env("XRAY_LOCATION_ASSET", &geodir);
+        }
+    }
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => {
+            let _ = fs::remove_file(&config_path);
+            let _ = fs::remove_file(&log_path);
+            return Err(format!("could not start {}", core.label()));
+        }
+    };
+    let mut guard = ProcessGuard {
+        child,
+        files: vec![config_path, log_path],
+    };
+    let deadline = Instant::now() + Duration::from_millis(6000);
+    let mut ready = false;
+    while Instant::now() < deadline {
+        match guard.child.try_wait() {
+            Ok(Some(_)) => break,
+            Err(_) => break,
+            Ok(None) => {}
+        }
+        if tcp_open(mixed_port) {
+            ready = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    if !ready {
+        let log_hint = guard
+            .files
+            .get(1)
+            .map(|p| tail_of_file(p, 3))
+            .unwrap_or_default();
+        return Err(if log_hint.contains("no core log output") || log_hint.is_empty() {
+            format!("{} test core failed to start", core.label())
+        } else {
+            short(
+                &format!("{} test core failed to start: {log_hint}", core.label()),
+                100,
+            )
+        });
+    }
+    Ok(TransientSingle {
+        _guard: guard,
+        mixed_port,
+    })
+}
+
+fn speed_test_one(
+    run_dir: &Path,
+    profile: &Profile,
+    settings: &Settings,
+    sing_box_bin: Option<&Path>,
+    xray_bin: Option<&Path>,
+) -> Result<SpeedSample, String> {
+    let url = settings.speed_test_url.trim();
+    if url.is_empty() {
+        return Err("no speed test URL".to_string());
+    }
+    let proxy = start_transient_single(run_dir, profile, settings, sing_box_bin, xray_bin)?;
+    let timeout =
+        Duration::from_millis(settings.speed_test_timeout_ms.clamp(500, 60_000) as u64);
+    let max_bytes = page_size_bytes_from_kb(settings.speed_test_page_size_kb);
+    let proxy_url = format!("http://127.0.0.1:{}", proxy.mixed_port);
+    let result = measure_download_speed(Some(&proxy_url), url, timeout, max_bytes);
+    drop(proxy);
+    result.map_err(|e| short(&e, 100))
+}
+
+fn udp_test_one(
+    run_dir: &Path,
+    profile: &Profile,
+    settings: &Settings,
+    target: &UdpTarget,
+    sing_box_bin: Option<&Path>,
+    xray_bin: Option<&Path>,
+) -> Result<u32, String> {
+    let proxy = start_transient_single(run_dir, profile, settings, sing_box_bin, xray_bin)?;
+    let timeout = Duration::from_millis(settings.test_timeout_ms.clamp(500, 60_000) as u64);
+    let proxy_addr = format!("127.0.0.1:{}", proxy.mixed_port);
+    let result = socks5_udp_probe(&proxy_addr, target, timeout);
+    drop(proxy);
+    result.map_err(|e| short(&e, 100))
+}
+
+fn normalize_test_profiles(
+    profiles: &[Profile],
+) -> (Vec<Profile>, Vec<(String, &'static str)>) {
+    let mut supported = Vec::new();
+    let mut unsupported = Vec::new();
+    for source in profiles {
+        let mut p = source.clone();
+        if p.id.trim().is_empty() {
+            p.id = p.compute_id();
+        } else {
+            p.id = p.id.trim().to_string();
+        }
+        if sing_box_supported(&p).is_ok()
+            || (xray_required(&p) && xray_supported(&p).is_ok())
+        {
+            supported.push(p);
+        } else {
+            unsupported.push((p.id, "unsupported"));
+        }
+    }
+    (supported, unsupported)
+}
+
+/// Measure download speed for each profile through an isolated transient core.
+///
+/// Never touches the live engine: each profile runs in its own temporary
+/// process on reserved free ports, and its config/log files are removed when
+/// the worker finishes. `concurrency == 0` uses
+/// `Settings::mixed_concurrency_count`.
+pub fn speed_test(
+    run_dir: &Path,
+    profiles: &[Profile],
+    settings: &Settings,
+    concurrency: usize,
+    on_result: &(dyn Fn(&str, Result<SpeedSample, String>) + Send + Sync),
+) {
+    let (list, unsupported) = normalize_test_profiles(profiles);
+    for (id, msg) in unsupported {
+        on_result(&id, Err(msg.to_string()));
+    }
+    if list.is_empty() {
+        return;
+    }
+    let sing = find_core(CoreKind::SingBox, settings).ok();
+    let xray = find_core(CoreKind::Xray, settings).ok();
+    let configured = if concurrency == 0 {
+        settings.mixed_concurrency_count.max(1) as usize
+    } else {
+        concurrency
+    };
+    let workers = configured.max(1).min(list.len());
+    let next = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(profile) = list.get(idx) else {
+                        break;
+                    };
+                    let result = speed_test_one(
+                        run_dir,
+                        profile,
+                        settings,
+                        sing.as_deref(),
+                        xray.as_deref(),
+                    );
+                    on_result(&profile.id, result);
+                }
+            });
+        }
+    });
+}
+
+/// Measure UDP delay to `Settings::udp_test_target` through each profile's
+/// isolated transient core using SOCKS5 UDP ASSOCIATE. `concurrency == 0` uses
+/// `Settings::mixed_concurrency_count`.
+pub fn udp_test(
+    run_dir: &Path,
+    profiles: &[Profile],
+    settings: &Settings,
+    concurrency: usize,
+    on_result: &(dyn Fn(&str, Result<u32, String>) + Send + Sync),
+) {
+    let (list, unsupported) = normalize_test_profiles(profiles);
+    let target = match parse_udp_target(&settings.udp_test_target) {
+        Ok(t) => t,
+        Err(e) => {
+            let msg = short(&e, 100);
+            for (id, _) in &unsupported {
+                on_result(id, Err(msg.clone()));
+            }
+            for p in &list {
+                on_result(&p.id, Err(msg.clone()));
+            }
+            return;
+        }
+    };
+    for (id, msg) in unsupported {
+        on_result(&id, Err(msg.to_string()));
+    }
+    if list.is_empty() {
+        return;
+    }
+    let sing = find_core(CoreKind::SingBox, settings).ok();
+    let xray = find_core(CoreKind::Xray, settings).ok();
+    let configured = if concurrency == 0 {
+        settings.mixed_concurrency_count.max(1) as usize
+    } else {
+        concurrency
+    };
+    let workers = configured.max(1).min(list.len());
+    let next = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(profile) = list.get(idx) else {
+                        break;
+                    };
+                    let result = udp_test_one(
+                        run_dir,
+                        profile,
+                        settings,
+                        &target,
+                        sing.as_deref(),
+                        xray.as_deref(),
+                    );
+                    on_result(&profile.id, result);
+                }
+            });
+        }
+    });
+}
+
+impl Engine {
+    /// Convenience wrapper around [`speed_test`] using this engine's run dir.
+    pub fn speed_test(
+        &self,
+        profiles: &[Profile],
+        settings: &Settings,
+        concurrency: usize,
+        on_result: &(dyn Fn(&str, Result<SpeedSample, String>) + Send + Sync),
+    ) {
+        speed_test(&self.run_dir, profiles, settings, concurrency, on_result);
+    }
+
+    /// Convenience wrapper around [`udp_test`] using this engine's run dir.
+    pub fn udp_test(
+        &self,
+        profiles: &[Profile],
+        settings: &Settings,
+        concurrency: usize,
+        on_result: &(dyn Fn(&str, Result<u32, String>) + Send + Sync),
+    ) {
+        udp_test(&self.run_dir, profiles, settings, concurrency, on_result);
     }
 }
 
@@ -1590,6 +2806,7 @@ mod tests {
 
     #[test]
     fn tcp_test_reports_ok_refused_dns_and_unknown_ids() {
+        let _live = LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let open_port = listener.local_addr().unwrap().port();
         // Keep accepting in the background so the connect completes.
@@ -1827,6 +3044,72 @@ mod tests {
     }
 
     #[test]
+    fn live_custom_config_start_and_stop() {
+        let _live = LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = temp_dir("live-custom");
+        let sing = live_sing_box();
+        let xray = live_xray();
+        if sing.is_none() && xray.is_none() {
+            eprintln!("skipping live custom test: no cores found");
+            return;
+        }
+        let closed = free_port();
+        let sing_cfg = format!(
+            r#"{{"outbounds":[{{"type":"socks","tag":"proxy","server":"127.0.0.1","server_port":{closed}}}]}}"#
+        );
+        let xray_cfg = format!(
+            r#"{{"outbounds":[{{"protocol":"socks","tag":"proxy","settings":{{"servers":[{{"address":"127.0.0.1","port":{closed}}}]}}}}]}}"#
+        );
+        let make = |raw: String, id: &str| Profile {
+            id: id.into(),
+            protocol: crate::model::Protocol::Custom,
+            remarks: "Custom".into(),
+            raw_config: Some(raw),
+            ..Profile::default()
+        };
+        let mut engine = Engine::new(base.join("run"), base.join("logs/core.log"));
+        if let Some(bin) = sing {
+            let (listeners, ports) = reserve_ports(1);
+            drop(listeners);
+            let opts = SingleOptions { mixed_port: ports[0] };
+            engine
+                .start_custom(
+                    &make(sing_cfg, "p-custom-sb"),
+                    CoreKind::SingBox,
+                    &opts,
+                    None,
+                    &bin,
+                    Duration::from_secs(5),
+                )
+                .expect("custom sing-box config should start");
+            assert!(tcp_open(ports[0]));
+            assert_eq!(engine.current_kind(), Some(CoreKind::SingBox));
+            engine.stop();
+            assert!(!tcp_open(ports[0]));
+        }
+        if let Some(bin) = xray {
+            let (listeners, ports) = reserve_ports(1);
+            drop(listeners);
+            let opts = SingleOptions { mixed_port: ports[0] };
+            engine
+                .start_custom(
+                    &make(xray_cfg, "p-custom-xr"),
+                    CoreKind::Xray,
+                    &opts,
+                    None,
+                    &bin,
+                    Duration::from_secs(5),
+                )
+                .expect("custom xray config should start");
+            assert!(tcp_open(ports[0]));
+            assert_eq!(engine.current_kind(), Some(CoreKind::Xray));
+            engine.stop();
+            assert!(!tcp_open(ports[0]));
+        }
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
     fn live_real_test_on_synthetic_unreachable_profiles_returns_errors() {
         let _live = LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let base = temp_dir("live-real-synthetic");
@@ -1875,4 +3158,372 @@ mod tests {
         }
         let _ = fs::remove_dir_all(base);
     }
+    #[test]
+    fn live_speed_and_udp_probes_use_isolated_transient_configs() {
+        let Some(bin) = live_sing_box() else {
+            eprintln!("skipping live probe test: sing-box not found");
+            return;
+        };
+        let _ = bin;
+        let _live = LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = temp_dir("live-probes");
+        let closed = free_port();
+        let profiles = vec![synthetic_ss("p-probe", closed)];
+        let mut routing = crate::model::RoutingSettings::default();
+        routing.rules.push(crate::model::RoutingRule::new("Force direct", "direct"));
+        routing.default_outbound = "direct".into();
+        routing.second_port = 21812;
+        routing.lan_port = 21813;
+        let settings = Settings {
+            speed_test_url: "http://127.0.0.1:1/".into(),
+            speed_test_timeout_ms: 500,
+            speed_test_page_size_kb: 16,
+            test_timeout_ms: 500,
+            udp_test_target: "ntp:127.0.0.1:1".into(),
+            mixed_concurrency_count: 1,
+            tun: crate::model::TunSettings {
+                enabled: true,
+                ..Default::default()
+            },
+            routing,
+            ..Settings::default()
+        };
+        // TUN + extra ports + direct routing are stripped from probe configs, so
+        // the transient sing-box starts and routes through the profile only.
+        let speed_results = Mutex::new(std::collections::HashMap::new());
+        super::speed_test(&base.join("run"), &profiles, &settings, 0, &|id, res| {
+            speed_results
+                .lock()
+                .unwrap()
+                .insert(id.to_string(), res.map(|s| s.bytes_per_sec));
+        });
+        assert!(speed_results
+            .lock()
+            .unwrap()
+            .get("p-probe")
+            .unwrap()
+            .is_err());
+        let udp_results = Mutex::new(std::collections::HashMap::new());
+        super::udp_test(&base.join("run"), &profiles, &settings, 0, &|id, res| {
+            udp_results.lock().unwrap().insert(id.to_string(), res);
+        });
+        assert!(udp_results
+            .lock()
+            .unwrap()
+            .get("p-probe")
+            .unwrap()
+            .is_err());
+        let leftovers: Vec<_> = fs::read_dir(base.join("run"))
+            .map(|entries| {
+                entries
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| n.starts_with("test-"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(leftovers.is_empty(), "leftover test files: {leftovers:?}");
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn speed_and_udp_tests_report_unsupported_and_validation_errors() {
+        let base = temp_dir("speed-udp-unsupported");
+        let run = base.join("run");
+        let unsupported = vec![Profile {
+            id: "p-wg".into(),
+            protocol: crate::model::Protocol::WireGuard,
+            address: "203.0.113.9".into(),
+            port: 51820,
+            remarks: "WG unsupported".into(),
+            ..Profile::default()
+        }];
+        let settings = Settings::default();
+        let speed_results = Mutex::new(std::collections::HashMap::new());
+        super::speed_test(&run, &unsupported, &settings, 0, &|id, res| {
+            speed_results
+                .lock()
+                .unwrap()
+                .insert(id.to_string(), res.map(|s| s.bytes_per_sec));
+        });
+        assert_eq!(
+            speed_results
+                .lock()
+                .unwrap()
+                .get("p-wg")
+                .unwrap()
+                .as_ref()
+                .unwrap_err(),
+            "unsupported"
+        );
+        let udp_results = Mutex::new(std::collections::HashMap::new());
+        super::udp_test(&run, &unsupported, &settings, 0, &|id, res| {
+            udp_results.lock().unwrap().insert(id.to_string(), res);
+        });
+        assert_eq!(
+            udp_results
+                .lock()
+                .unwrap()
+                .get("p-wg")
+                .unwrap()
+                .as_ref()
+                .unwrap_err(),
+            "unsupported"
+        );
+
+        // Supported profile with empty speed URL / invalid UDP target fails before spawning.
+        let supported = vec![synthetic_ss("p-ss", 9)];
+        let no_url = Settings {
+            speed_test_url: String::new(),
+            ..Settings::default()
+        };
+        let res = Mutex::new(std::collections::HashMap::new());
+        super::speed_test(&run, &supported, &no_url, 0, &|id, r| {
+            res.lock().unwrap().insert(id.to_string(), r);
+        });
+        assert_eq!(
+            res.lock()
+                .unwrap()
+                .get("p-ss")
+                .unwrap()
+                .as_ref()
+                .unwrap_err(),
+            "no speed test URL"
+        );
+        let bad_udp = Settings {
+            udp_test_target: "bad".into(),
+            ..Settings::default()
+        };
+        let res = Mutex::new(std::collections::HashMap::new());
+        super::udp_test(&run, &supported, &bad_udp, 0, &|id, r| {
+            res.lock().unwrap().insert(id.to_string(), r);
+        });
+        let err = res.lock().unwrap().get("p-ss").unwrap().as_ref().unwrap_err().clone();
+        assert!(err.contains("port"), "unexpected error {err}");
+
+        // No temp test files or dirs are left behind when nothing spawned.
+        let leftovers: Vec<_> = fs::read_dir(&run)
+            .map(|entries| {
+                entries
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(leftovers.is_empty(), "leftover test files: {leftovers:?}");
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn connections_parse_and_chain_deltas() {
+        let body = r#"{
+            "uploadTotal": 300,
+            "downloadTotal": 900,
+            "connections": [
+                {"id":"c1","chains":["proxy","p-one"],"upload":100,"download":400},
+                {"id":"c2","chains":["proxy","Group","p-two"],"upload":50,"download":200}
+            ]
+        }"#;
+        let totals = parse_connections_body(body).unwrap();
+        assert_eq!(totals.upload_total, 300);
+        assert_eq!(totals.download_total, 900);
+        assert_eq!(totals.connections, 2);
+        assert_eq!(totals.records.len(), 2);
+        assert_eq!(totals.records[1].chains, vec!["proxy", "Group", "p-two"]);
+
+        let mut prev = HashMap::new();
+        let first = diff_chain_traffic(&mut prev, &totals.records);
+        assert_eq!(first.len(), 3);
+        assert!(first.contains(&("p-one".to_string(), 100, 400)));
+        assert!(first.contains(&("Group".to_string(), 50, 200)));
+        assert!(first.contains(&("p-two".to_string(), 50, 200)));
+
+        // Same records again -> no deltas.
+        let second = diff_chain_traffic(&mut prev, &totals.records);
+        assert!(second.is_empty());
+
+        // c1 grows, c2 closes, c3 opens.
+        let next = vec![
+            ConnectionRecord { id: "c1".into(), chains: vec!["proxy".into(), "p-one".into()], upload: 160, download: 500, ..Default::default() },
+            ConnectionRecord { id: "c3".into(), chains: vec!["proxy".into(), "p-three".into()], upload: 10, download: 20, ..Default::default() },
+        ];
+        let third = diff_chain_traffic(&mut prev, &next);
+        assert!(third.contains(&("p-one".to_string(), 60, 100)));
+        assert!(third.contains(&("p-three".to_string(), 10, 20)));
+        assert!(!prev.contains_key("c2"));
+        assert_eq!(prev.get("c1"), Some(&(160, 500)));
+    }
+
+
+    #[test]
+    fn connections_metadata_and_proxies_parse() {
+        let body = r#"{
+            "uploadTotal": 10,
+            "downloadTotal": 20,
+            "connections": [
+                {
+                    "id": "c1",
+                    "chains": ["proxy", "tokyo"],
+                    "upload": 10,
+                    "download": 20,
+                    "rule": "DomainSuffix",
+                    "rulePayload": "example.net",
+                    "start": "2026-01-01T00:00:00Z",
+                    "metadata": {
+                        "network": "tcp",
+                        "host": "www.example.net",
+                        "destinationIP": "203.0.113.10",
+                        "destinationPort": "443",
+                        "process": "curl"
+                    }
+                },
+                {
+                    "id": "c2",
+                    "chains": ["proxy", "direct"],
+                    "upload": 0,
+                    "download": 0,
+                    "metadata": {"host": "", "destinationIP": "198.51.100.1", "destinationPort": 53, "network": "udp"}
+                }
+            ]
+        }"#;
+        let totals = parse_connections_body(body).unwrap();
+        let r = &totals.records[0];
+        assert_eq!(r.host, "www.example.net");
+        assert_eq!(r.destination_ip, "203.0.113.10");
+        assert_eq!(r.destination_port, 443);
+        assert_eq!(r.network, "tcp");
+        assert_eq!(r.rule, "DomainSuffix");
+        assert_eq!(r.rule_payload, "example.net");
+        assert_eq!(r.start, "2026-01-01T00:00:00Z");
+        assert_eq!(r.process, "curl");
+        assert_eq!(totals.records[1].destination_port, 53);
+        assert_eq!(totals.records[1].network, "udp");
+
+        let proxies = r#"{
+            "proxies": {
+                "proxy": {"type": "Selector", "now": "tokyo", "all": ["tokyo", "osaka", "direct"]},
+                "auto": {"type": "URLTest", "now": "osaka", "all": ["tokyo", "osaka"]},
+                "tokyo": {"type": "VLESS", "alive": true, "history": [{"delay": 42}]},
+                "osaka": {"type": "VMess", "alive": false, "history": [{"delay": 0}]},
+                "direct": {"type": "Direct"}
+            }
+        }"#;
+        let groups = parse_proxies_body(proxies).unwrap();
+        assert_eq!(groups.len(), 2);
+        let selector = groups.iter().find(|g| g.name == "proxy").unwrap();
+        assert_eq!(selector.kind, "Selector");
+        assert_eq!(selector.now, "tokyo");
+        assert_eq!(selector.members.len(), 3);
+        assert!(selector.members[0].now);
+        assert_eq!(selector.members[0].delay_ms, Some(42));
+        assert_eq!(selector.members[1].alive, Some(false));
+        assert!(parse_proxies_body("{}").is_err());
+    }
+
+    #[test]
+    fn clash_api_switch_close_proxies_against_local_mock() {
+        use std::sync::Mutex as StdMutex;
+        let seen: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen_srv = seen.clone();
+        let srv = thread::spawn(move || {
+            // Expect four requests: PUT proxies, GET proxies, DELETE connection, DELETE all.
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first = req.lines().next().unwrap_or("").to_string();
+                seen_srv.lock().unwrap().push(first.clone());
+                let (status, body) = if first.starts_with("PUT /proxies/") {
+                    ("204 No Content", String::new())
+                } else if first.starts_with("GET /proxies") {
+                    (
+                        "200 OK",
+                        r#"{"proxies":{"proxy":{"type":"Selector","now":"b","all":["a","b"]},"a":{"type":"VLESS"},"b":{"type":"VMess"}}}"#.to_string(),
+                    )
+                } else if first.starts_with("DELETE /connections/conn%2F1") {
+                    ("204 No Content", String::new())
+                } else if first.starts_with("DELETE /connections") {
+                    ("204 No Content", String::new())
+                } else {
+                    ("404 Not Found", String::new())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        switch_proxy(port, "proxy", "b").unwrap();
+        let groups = read_proxies(port).unwrap();
+        assert_eq!(groups[0].now, "b");
+        close_connection(port, "conn/1").unwrap();
+        close_all_connections(port).unwrap();
+        srv.join().unwrap();
+        let lines = seen.lock().unwrap().clone();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], "PUT /proxies/proxy HTTP/1.1");
+        assert_eq!(lines[1], "GET /proxies HTTP/1.1");
+        assert_eq!(lines[2], "DELETE /connections/conn%2F1 HTTP/1.1");
+        assert_eq!(lines[3], "DELETE /connections HTTP/1.1");
+        // Error status is reported.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = listener.local_addr().unwrap().port();
+        let srv2 = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = vec![0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        assert!(close_connection(port2, "missing").is_err());
+        srv2.join().unwrap();
+    }
+
+    #[test]
+    fn log_tail_and_clear_helpers() {
+        let dir = std::env::temp_dir().join(format!("bifrost-logtest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("logs/core.log");
+        assert_eq!(read_log_tail(&path, 10, 4096).unwrap(), "");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let content = (1..=20).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        fs::write(&path, content).unwrap();
+        let tail = read_log_tail(&path, 5, 4096).unwrap();
+        assert_eq!(tail, "line 16\nline 17\nline 18\nline 19\nline 20");
+        // Byte limit trims from the middle of a line to the next full line.
+        let tail_small = read_log_tail(&path, 100, 32).unwrap();
+        assert!(tail_small.starts_with("line "));
+        assert!(tail_small.ends_with("line 20"));
+        clear_log_file(&path).unwrap();
+        assert_eq!(read_log_tail(&path, 10, 4096).unwrap(), "");
+        clear_log_file(&path).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn log_filtering_regex_and_literal_fallback() {
+        let lines: Vec<String> = vec![
+            "[10:00:00] Connected to Tokyo".into(),
+            "[10:00:01] inbound/vless: error timeout".into(),
+            "[10:00:02] outbound/direct: dns query".into(),
+        ];
+        let (all, err) = filter_log_lines(&lines, "");
+        assert_eq!(all.len(), 3);
+        assert!(err.is_none());
+        let (errs, err) = filter_log_lines(&lines, "ERROR|warn");
+        assert_eq!(errs.len(), 1);
+        assert!(err.is_none());
+        let (fallback, err) = filter_log_lines(&lines, "[10:00:01");
+        assert!(err.is_some());
+        assert_eq!(fallback.len(), 1);
+        assert!(fallback[0].contains("error timeout"));
+    }
+
 }

@@ -11,13 +11,19 @@ pub mod widgets;
 use rune::{Cx, El, col, el, row};
 use rune_kit::root;
 
+use crate::i18n;
 use crate::state::{Page, State};
 use crate::theme;
 
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
+    state.observe_window(cx.window_size());
     let dark = state.theme_dark(cx.system_dark());
     let narrow = cx.window_width() < 1100.0;
-    let k = theme::kit(dark);
+    let ui = &state.snapshot.settings.ui;
+    i18n::set_language(&ui.language);
+    theme::set_typography(ui.font_scale_percent, &ui.font_family);
+    let k_owned = theme::kit_for(dark, &ui.accent);
+    let k = &k_owned;
     let mut overlays: Vec<El> = Vec::new();
 
     let main: El = match state.page {

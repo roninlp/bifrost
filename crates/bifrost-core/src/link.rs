@@ -409,6 +409,9 @@ fn apply_stream_params(
     if let Some(fp) = params.get_trimmed(&["fp", "fingerprint"]) {
         p.fingerprint = Some(fp);
     }
+    if let Some(ua) = params.get_trimmed(&["ua", "useragent", "user_agent"]) {
+        p.user_agent = Some(ua);
+    }
     if let Some(v) = params.get_bool(&["allowinsecure", "allow_insecure", "insecure"]) {
         p.allow_insecure = v;
     }
@@ -453,6 +456,7 @@ pub fn parse_link(input: &str) -> Result<Profile, LinkError> {
         "socks" | "socks5" | "socks5h" => parse_socks(raw, rest),
         "http" | "https" => parse_http_proxy(raw, rest),
         "naive+https" | "naive+quic" => parse_naive(raw, rest),
+        "masque" => parse_masque(raw, rest),
         other => Err(LinkError::UnsupportedScheme(other.to_string())),
     }
 }
@@ -875,6 +879,61 @@ fn parse_naive(raw: &str, _rest: &str) -> Result<Profile, LinkError> {
         ..Profile::default()
     };
     if let Some(sni) = parsed.query.get_trimmed(&["sni", "servername", "peer"]) {
+        profile.sni = Some(sni);
+    }
+    if let Some(v) = parsed
+        .query
+        .get_bool(&["allowinsecure", "allow_insecure", "insecure"])
+    {
+        profile.allow_insecure = v;
+    }
+    if let Some(fp) = parsed.query.get_trimmed(&["fp", "fingerprint"]) {
+        profile.fingerprint = Some(fp);
+    }
+    if let Some(alpn) = parsed.query.get(&["alpn"]) {
+        profile.alpn = split_alpn(alpn);
+    }
+    Ok(finalize(profile, raw, parsed.fragment))
+}
+
+/// Parse `masque://[user[:pass]@]host[:port]?...` links. Port defaults to 443
+/// and transport is always QUIC over TLS. Credentials are optional so token /
+/// unauthenticated endpoint URIs can be represented too.
+fn parse_masque(raw: &str, _rest: &str) -> Result<Profile, LinkError> {
+    let parsed = ParsedUrl::parse(raw)?;
+    let port = match parsed.port {
+        Some(0) => return Err(LinkError::InvalidPort("0".to_string())),
+        Some(p) => p,
+        None => 443,
+    };
+    let (mut username, mut password) = parsed
+        .userinfo
+        .as_deref()
+        .map(split_user_pass)
+        .unwrap_or((None, None));
+    if password.is_none() {
+        password = parsed
+            .query
+            .get_trimmed(&["password", "pass", "token"])
+            .or(password);
+    }
+    if username.is_none() {
+        username = parsed
+            .query
+            .get_trimmed(&["username", "user", "uuid", "id"])
+            .or(username);
+    }
+    let mut profile = Profile {
+        protocol: Protocol::Masque,
+        address: parsed.host.clone(),
+        port,
+        username,
+        password,
+        tls: TlsMode::Tls,
+        network: "quic".to_string(),
+        ..Profile::default()
+    };
+    if let Some(sni) = parsed.query.get_trimmed(&["sni", "servername", "server_name", "peer"]) {
         profile.sni = Some(sni);
     }
     if let Some(v) = parsed
@@ -1411,6 +1470,15 @@ fn parse_wireguard(raw: &str) -> Result<Profile, LinkError> {
         None => Vec::new(),
     };
     let mtu = query.get_u32(&["mtu"]).filter(|v| *v > 0);
+    let dns: Vec<String> = query
+        .get(&["dns"])
+        .map(|v| {
+            v.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
     let p = Profile {
         protocol: Protocol::WireGuard,
         address: parsed.host.clone(),
@@ -1421,6 +1489,7 @@ fn parse_wireguard(raw: &str) -> Result<Profile, LinkError> {
         local_address,
         reserved,
         mtu,
+        dns,
         network: "udp".to_string(),
         ..Profile::default()
     };
@@ -1796,7 +1865,7 @@ mod tests {
     fn wireguard_schemes() {
         let std_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
         let link = format!(
-            "wireguard://{std_key}@wg.example.net:51820?publickey={std_key}&presharedkey={std_key}&address=172.16.0.2%2F32%2Cfd00%3A%3A2%2F128&mtu=1420&reserved=1%2C2%2C3#WG%20Node"
+            "wireguard://{std_key}@wg.example.net:51820?publickey={std_key}&presharedkey={std_key}&address=172.16.0.2%2F32%2Cfd00%3A%3A2%2F128&mtu=1420&reserved=1%2C2%2C3&dns=1.1.1.1%2C2606%3A4700%3A4700%3A%3A1111#WG%20Node"
         );
         let p = ok(&link);
         assert_eq!(p.protocol, Protocol::WireGuard);
@@ -1809,6 +1878,7 @@ mod tests {
         assert_eq!(p.local_address, vec!["172.16.0.2/32", "fd00::2/128"]);
         assert_eq!(p.mtu, Some(1420));
         assert_eq!(p.reserved, vec![1, 2, 3]);
+        assert_eq!(p.dns, vec!["1.1.1.1", "2606:4700:4700::1111"]);
 
         let wg = ok(&format!(
             "wg://{std_key}@wg2.example.net:51820?publicKey={std_key}&address=10.0.0.2&reserved=AQID#WG2"
@@ -1878,6 +1948,25 @@ mod tests {
         let naive_quic = ok("naive+quic://user:pass@naive2.example.net:443#NaiveQUIC");
         assert_eq!(naive_quic.network, "quic");
         assert_eq!(naive_quic.tls, TlsMode::Tls);
+
+        let masque = ok(
+            "masque://user:pass@masque.example.net:443?sni=masque.example.net&alpn=h2&insecure=1#MASQUE",
+        );
+        assert_eq!(masque.protocol, Protocol::Masque);
+        assert_eq!(masque.address, "masque.example.net");
+        assert_eq!(masque.port, 443);
+        assert_eq!(masque.username.as_deref(), Some("user"));
+        assert_eq!(masque.password.as_deref(), Some("pass"));
+        assert_eq!(masque.tls, TlsMode::Tls);
+        assert_eq!(masque.network, "quic");
+        assert_eq!(masque.sni.as_deref(), Some("masque.example.net"));
+        assert_eq!(masque.alpn, vec!["h2"]);
+        assert!(masque.allow_insecure);
+        let masque_default_port = ok("masque://masque2.example.net#M2");
+        assert_eq!(masque_default_port.port, 443);
+        assert_eq!(masque_default_port.username, None);
+        let masque_token = ok("masque://masque3.example.net?token=abc#M3");
+        assert_eq!(masque_token.password.as_deref(), Some("abc"));
     }
 
     #[test]
